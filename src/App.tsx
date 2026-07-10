@@ -134,7 +134,7 @@ function App() {
         setTrackerProjectSlug(detectedGitInfo.project_slug);
       }
       if (detectedGitInfo.detected_tracker) {
-        setTrackerKind(detectedGitInfo.detected_tracker);
+        handleTrackerKindChange(detectedGitInfo.detected_tracker);
       }
     }
   };
@@ -253,8 +253,6 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 5. Once all verification checks pass and the issue is resolved, conclude the
   turn.`); // Background effect to auto-detect Git & Agent commands on mount
   useEffect(() => {
-    if (!isSetupOpen) return;
-
     const detectAll = async () => {
       // 1. Auto-detect Git Info
       try {
@@ -318,7 +316,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
     };
 
     detectAll();
-  }, [isSetupOpen]);
+  }, []);
 
   // Step 1: Workspace setup verification
   useEffect(() => {
@@ -787,15 +785,24 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
   // Open setup and fetch current settings if they exist
   const openSetupWizard = async () => {
     let loadedProjectDir = "";
+    let isMemoryDemo = false;
+    let currentKind = "";
+    let currentSlug = "";
+    let currentCommand = "";
     try {
       const data: any = await invoke("get_current_workflow");
       if (data && data.settings) {
         const s = data.settings;
         if (s.tracker) {
-          setTrackerKind(s.tracker.kind || "github");
+          currentKind = s.tracker.kind || "github";
+          currentSlug = s.tracker.project_slug || "";
+          if (currentKind === "memory") {
+            isMemoryDemo = true;
+          }
+          setTrackerKind(currentKind);
           setTrackerEndpoint(s.tracker.endpoint || "");
           setTrackerApiKey(s.tracker.api_key || "");
-          setTrackerProjectSlug(s.tracker.project_slug || "");
+          setTrackerProjectSlug(currentSlug);
           setTrackerAssignee(s.tracker.assignee || "");
           if (s.tracker.active_states) {
             setTrackerActiveStates(s.tracker.active_states.join(", "));
@@ -824,7 +831,8 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
           }
         }
         if (s.codex) {
-          setAgentCommand(s.codex.command || "");
+          currentCommand = s.codex.command || "";
+          setAgentCommand(currentCommand);
           setAgentProtocol(s.codex.protocol || "jsonrpc");
           setAgentThreadSandbox(s.codex.thread_sandbox || "workspace-write");
           setAgentTurnTimeout(s.codex.turn_timeout_ms || 3600000);
@@ -871,21 +879,92 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
       console.error("Failed to load current workflow settings:", e);
     }
 
+    let detectedSlug = "";
+    let detectedKind = "";
     try {
       const gitInfo: any = await invoke("detect_local_git_info");
       if (gitInfo) {
         if (!loadedProjectDir && gitInfo.project_dir) {
           setProjectDir(gitInfo.project_dir);
+          loadedProjectDir = gitInfo.project_dir;
         }
         if (gitInfo.project_slug) {
-          setTrackerProjectSlug((prev) => prev || gitInfo.project_slug || "");
+          detectedSlug = gitInfo.project_slug;
         }
         if (gitInfo.detected_tracker) {
-          setTrackerKind((prev) => prev || gitInfo.detected_tracker || "github");
+          detectedKind = gitInfo.detected_tracker;
         }
       }
     } catch (e) {
       console.warn("Failed to auto-detect Git/project info:", e);
+    }
+
+    // Auto-detect installed agents in PATH
+    let firstAvailableSelection: "codex" | "kiro" | "antigravity" | null = null;
+    const agentsList = [
+      { key: "codex", cmd: "codex app-server" },
+      { key: "kiro", cmd: "kiro-cli acp" },
+      { key: "antigravity", cmd: "agy --print -" },
+    ];
+    for (const agent of agentsList) {
+      try {
+        await invoke("verify_agent_command", { command: agent.cmd });
+        firstAvailableSelection = agent.key as any;
+        break; // first available agent
+      } catch {
+        // not in path
+      }
+    }
+
+    // Override offline memory demo or empty configuration with auto-detected settings
+    if (
+      isMemoryDemo ||
+      !loadedProjectDir ||
+      !currentSlug ||
+      currentSlug === "DEMO" ||
+      currentKind === "memory"
+    ) {
+      if (detectedSlug) {
+        setTrackerProjectSlug(detectedSlug);
+      }
+      if (detectedKind) {
+        handleTrackerKindChange(detectedKind);
+      } else {
+        handleTrackerKindChange("github"); // fallback default
+      }
+
+      if (firstAvailableSelection) {
+        if (firstAvailableSelection === "codex") {
+          setAgentSelection("codex");
+          setAgentCommand("codex app-server");
+          setAgentProtocol("jsonrpc");
+        } else if (firstAvailableSelection === "kiro") {
+          setAgentSelection("kiro");
+          setAgentCommand("kiro-cli acp");
+          setAgentProtocol("jsonrpc");
+        } else if (firstAvailableSelection === "antigravity") {
+          setAgentSelection("antigravity");
+          setAgentCommand("agy --print -");
+          setAgentProtocol("oneshot");
+        }
+      }
+
+      // Sensible default workspace root path
+      setWorkspaceRoot("~/dev/scratch/skrvm/workspaces");
+
+      // Auto-apply local/remote hook presets if a git repo is detected
+      if (detectedSlug && detectedKind) {
+        const preset = detectedKind === "gitlab" ? "gitlab_remote" : "github_remote";
+        applyPreset(preset);
+      }
+    } else {
+      // Keep loaded settings but merge detected ones if empty
+      if (detectedSlug) {
+        setTrackerProjectSlug((prev) => prev || detectedSlug);
+      }
+      if (detectedKind) {
+        setTrackerKind((prev) => prev || detectedKind);
+      }
     }
 
     setStep1Verified(false);
@@ -3059,6 +3138,75 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                     {trackerRequiredLabels
                       ? `, only issues labeled "${trackerRequiredLabels}".`
                       : ", every assigned issue is eligible."}
+                  </div>
+
+                  {/* Fast-Track Card */}
+                  {step1Verified &&
+                    step2Verified &&
+                    step3Verified &&
+                    step4Verified &&
+                    trackerKind !== "memory" && (
+                      <div className="fast-track-card" style={{ marginTop: "1rem" }}>
+                        <div className="fast-track-header">
+                          <span className="fast-track-badge">⚡ Fast-Track Setup Available</span>
+                          <span className="fast-track-desc">
+                            We verified a fully working configuration for your local repository.
+                            Skip the wizard and start immediately!
+                          </span>
+                        </div>
+                        <div className="fast-track-summary">
+                          <div className="fast-track-summary-item">
+                            <span>Tracker Slug</span>
+                            <strong title={trackerProjectSlug}>
+                              {trackerProjectSlug} ({trackerKind})
+                            </strong>
+                          </div>
+                          <div className="fast-track-summary-item">
+                            <span>Agent Command</span>
+                            <strong title={agentCommand}>{agentCommand}</strong>
+                          </div>
+                          <div className="fast-track-summary-item">
+                            <span>Sandbox Path</span>
+                            <strong title={workspaceRoot}>{workspaceRoot}</strong>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-fast-track"
+                          onClick={handleSaveWorkflow}
+                          disabled={isSavingWorkflow}
+                        >
+                          {isSavingWorkflow ? "Initializing..." : "⚡ Quick Initialize & Start"}
+                        </button>
+                      </div>
+                    )}
+
+                  {/* Compact Verification Status Row */}
+                  <div className="compact-verification-bar" style={{ marginTop: "1rem" }}>
+                    <div className="compact-verification-item">
+                      <span
+                        className={`compact-dot ${step1Verified ? "success" : step1Error ? "failed" : "loading"}`}
+                      ></span>
+                      <span>Workspace</span>
+                    </div>
+                    <div className="compact-verification-item">
+                      <span
+                        className={`compact-dot ${step2Verified ? "success" : step2Error ? "failed" : "loading"}`}
+                      ></span>
+                      <span>Tracker</span>
+                    </div>
+                    <div className="compact-verification-item">
+                      <span
+                        className={`compact-dot ${step3Verified ? "success" : step3Error ? "failed" : "loading"}`}
+                      ></span>
+                      <span>Agent</span>
+                    </div>
+                    <div className="compact-verification-item">
+                      <span
+                        className={`compact-dot ${step4Verified ? "success" : step4Error ? "failed" : "loading"}`}
+                      ></span>
+                      <span>Template</span>
+                    </div>
                   </div>
                 </div>
               )}
