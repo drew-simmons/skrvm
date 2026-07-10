@@ -4,7 +4,7 @@
 # Ensure all sensitive API keys are stored in environment variables.
 
 tracker:
-  # Supported kinds: "linear", "jira", or "memory" (for mock offline testing)
+  # Supported kinds: "github", "gitlab", "linear", "jira", and "local".
   kind: "linear"
 
   # Linear endpoint: "https://api.linear.app/graphql"
@@ -60,13 +60,13 @@ agent:
 # You can use "agents", "agy", "antigravity", "kiro", or "codex" as the block key.
 agents:
   # Command used by the runner to start the background coding agent.
-  # For jsonrpc: e.g. "codex app-server", "kiro-cli acp"
-  # For oneshot: e.g. "agy --print -", "kiro-cli chat"
+  # For jsonrpc: "codex app-server"
+  # For oneshot-arg: e.g. "agy --print" or "pi -p"
   command: "codex app-server"
 
   # Communication protocol to use:
-  # - "jsonrpc" (default): Performs multi-turn background JSON-RPC handshake (Codex, Kiro ACP)
-  # - "oneshot": Pipes the rendered prompt directly to stdin and runs CLI to completion (agy, Kiro TUI chat)
+  # - "jsonrpc": Codex app-server JSON-RPC
+  # - "oneshot-arg": Appends the prompt as an argument\n  # - "oneshot": Writes the prompt to stdin
   protocol: "jsonrpc"
 
   # The default thread sandbox security level
@@ -79,13 +79,13 @@ hooks:
 
   # 1. Runs immediately after sandbox folder creation. Bootstraps the target project repository.
   # Example: Clones target project and sets up a ticket-specific branch:
-  after_create: "git clone git@github.com:my-org/my-project.git . && git checkout -b {{ issue.branch_name }}"
+  after_create: "git clone git@github.com:my-org/my-project.git . && git checkout -b {{ issue.branch_name | shell_quote }}"
 
   # 2. Runs before launching the coding agent. Prepares environment dependencies.
   before_run: "pnpm install"
 
   # 3. Runs after each successful turn. Commits and pushes progress back to origin.
-  after_run: "git add . && git commit -m 'chore(skrvm): turn progression progress' --allow-empty && git push -u origin HEAD:{{ issue.branch_name }} && (if git remote get-url origin | grep -q 'github.com'; then gh pr create --title '{{ issue.title }}' --body 'Automated changes by Skrvm.' --head '{{ issue.branch_name }}' || true; elif git remote get-url origin | grep -q 'gitlab.com'; then glab mr create --title '{{ issue.title }}' --description 'Automated changes by Skrvm.' --source-branch '{{ issue.branch_name }}' || true; fi)"
+  after_run: "git add . && git commit -m 'chore(skrvm): agent progress' --allow-empty && git push -u origin {{ ('HEAD:' ~ issue.branch_name) | shell_quote }}"
 
   # Timeout for each shell hook (in milliseconds)
   timeout_ms: 120000

@@ -1,149 +1,80 @@
 ---
-title: Configuration Guide
-description: Detailed reference for the WORKFLOW.md file format, YAML parameters, and MiniJinja templates.
+title: Configuration
+description: WORKFLOW.md fields, defaults, templates, and lifecycle hooks.
 ---
 
-Skrvm Orchestrator's entire runtime behavior is configured via a single local
-file: `WORKFLOW.md`. This file is automatically watched and hot-reloaded every
-1.5 seconds by the Rust core, allowing you to update prompts, tools, and hooks
-live without restarting the dashboard.
+`WORKFLOW.md` is YAML front matter followed by a MiniJinja prompt.
 
+```yaml
 ---
-
-## 📄 File Format Overview
-
-`WORKFLOW.md` uses a **double-dash split format**:
-
-1. **YAML Frontmatter**: Defines trackers, directories, hooks, and process
-   configuration.
-2. **MiniJinja System Prompt**: A rich prompt template injected into coding
-   agents during execution.
-
-```markdown
----
-# 1. YAML Configuration Frontmatter
 tracker:
-  kind: "linear"
-  api_key: "$LINEAR_API_KEY"
-...
+  kind: github
+  endpoint: https://api.github.com
+  api_key: $GITHUB_TOKEN
+  project_slug: owner/repository
+  active_states: [Todo, In Progress]
+  terminal_states: [Done, Closed]
+
+workspace:
+  root: ~/dev/scratch/skrvm/workspaces
+
+agent:
+  max_concurrent_agents: 3
+  max_turns: 20
+  max_retry_backoff_ms: 300000
+
+agents:
+  command: codex app-server
+  protocol: jsonrpc
+
+hooks:
+  after_create: git clone git@github.com:owner/repository.git .
 ---
+Resolve {{ issue.identifier }}: {{ issue.title }}.
 
-# 2. MiniJinja System Prompt Template
-
-You are an elite agentic coding assistant, resolving issue {{ issue.identifier }}.
-...
+{{ issue.description }}
 ```
 
----
+## Tracker
 
-## ⚙️ YAML Key Reference
+- `kind`: `github`, `gitlab`, `linear`, `jira`, or `local`.
+- `endpoint`: API base URL, or a JSON path for `local`.
+- `api_key`: literal token or `$ENV_NAME`.
+- `project_slug`: repository, project, or Linear project identifier.
+- `assignee`: optional provider user identifier.
+- `active_states` and `terminal_states`: state mapping.
+- `required_labels`: issue must contain at least one configured label.
 
-Here is a full breakdown of the configuration keys available in the YAML block:
+## Scheduler and workspace
 
-### `tracker` (VCS & Issue Trackers)
+- `polling.interval_ms`: tracker poll interval; must be greater than zero.
+- `workspace.root`: absolute, relative, `~`, or `$ENV_NAME` path.
+- `agent.max_concurrent_agents`: global worker limit.
+- `agent.max_turns`: maximum agent launches before stopping or handing off.
+- `agent.max_retry_backoff_ms`: exponential retry delay cap.
+- `agent.max_concurrent_agents_by_state`: optional per-state limits.
+- `agent.team_profile`: setup-wizard metadata.
 
-Configures how Skrvm polls active tickets and checks upstream status.
+## Agent runner
 
-- `kind`: The type of tracker. Supported options: `"linear"`, `"jira"`, or
-  `"memory"`.
-- `endpoint`: The base domain/API URL (e.g., `https://your-domain.atlassian.net`
-  for Jira). Leave empty for Linear or Memory.
-- `api_key`: Authorization token (e.g. `$LINEAR_API_KEY`). Supports environment
-  variable resolution.
-- `project_slug`: Project or team shorthand identifier (e.g., `PROJ`).
-- `assignee` _(Optional)_: Filter tickets assigned to a specific user (use
-  `"me"` for Linear).
-- `active_states`: List of tracker states mapped to the active pipeline (e.g.,
-  `["Todo", "In Progress"]`).
-- `terminal_states`: List of completed states (e.g., `["Closed", "Done"]`).
+- `agents.command`: shell command that launches the agent.
+- `agents.protocol`: `jsonrpc`, `oneshot-arg`, or `oneshot`.
+- `agents.thread_sandbox`: Codex app-server sandbox mode.
+- `agents.approval_policy`: Codex app-server approval policy.
+- `agents.turn_timeout_ms`: total process/turn timeout.
+- `agents.read_timeout_ms`: Codex handshake read timeout.
+- `agents.stall_timeout_ms`: Codex no-output timeout; zero disables it.
 
-### `polling`
+Legacy `codex`, `kiro`, `antigravity`, and `agy` blocks are accepted as
+aliases. Saving through the app writes the canonical `agents` block.
 
-Specifies synchronization intervals.
+## Hooks
 
-- `interval_ms`: Frequency (in milliseconds) with which the orchestrator polls
-  your issue tracker.
+`after_create`, `before_run`, and `after_run` are shell scripts. Hook
+templates receive `issue`, `attempt`, `project_slug`,
+`tracker`, `workspace`, and `project_dir`.
 
-### `workspace`
-
-Manages local sandbox directories.
-
-- `root`: Path to the directory where issue work folders are created. Supports
-  tilde `~` (e.g., `~/dev/workspaces`) and environment variables.
-
-### `agent`
-
-Controls background process limits.
-
-- `max_concurrent_agents`: The maximum number of background coding processes
-  allowed to execute simultaneously.
-- `max_turns`: The turn threshold after which the agent is halted to prevent
-  infinite loops.
-- `max_retry_backoff_ms`: Scaled delay cap for exponential error backoffs.
-
-### `agents`
-
-Details the process execution profile.
-
-- `command`: Shell command used to boot the coding agent (e.g.,
-  `codex app-server`, `kiro app-server`, or `./scratch/mock_agent.sh`).
-- `thread_sandbox`: Sandbox isolation mode (e.g., `"workspace-write"`).
-- `turn_timeout_ms`: Maximum execution time allowed per turn.
-
-### `hooks`
-
-Declares shell commands executed at distinct lifecycle stages of a ticket's
-workspace folder.
-
-- `after_create`: Executed immediately after creating the sandbox folder. Ideal
-  for cloning target repositories and creating branches:
-
-  ```yaml
-  hooks:
-    after_create: "git clone --depth 1 git@github.com:my-org/my-project.git . && git checkout -b feature/skrvm-{{ issue.identifier }}"
-  ```
-
-- `before_run`: Executed before launching each agent turn. Best used for
-  installing node modules or packages:
-
-  ```yaml
-  hooks:
-    before_run: "pnpm install"
-  ```
-
-- `after_run`: Executed immediately after a turn successfully completes. Useful
-  for committing and pushing updates:
-
-  ```yaml
-  hooks:
-    after_run: "git add . && git commit -m 'skrvm: turn progress' --allow-empty && git push origin HEAD"
-  ```
-
-- `timeout_ms`: The execution window limit for all hook processes.
-
----
-
-## 🔒 Dynamic Env Resolution
-
-To keep sensitive keys and personal configurations out of Git, Skrvm supports
-dynamic env resolution. Prefix any string in your YAML config with `$` (e.g.
-`api_key: "$JIRA_API_KEY"`), and Skrvm will read the value directly from your
-host environment at runtime.
-
----
-
-## 📝 MiniJinja Prompts
-
-The markdown content below the closing yaml separator (`---`) serves as a system
-prompt template compiled via **MiniJinja** (Jinja2-compatible syntax). Skrvm
-binds ticket-specific properties to the environment dynamically during agent
-creation.
-
-### Injected Context Variables
-
-You can reference these variables in your prompt layout:
-
-- `{{ issue.identifier }}`: The tracker key (e.g., `PROJ-123`).
-- `{{ issue.title }}`: The title of the ticket.
-- `{{ issue.state }}`: The status string of the ticket.
-- `{{ issue.description }}`: The issue's body description.
+Undefined template values are errors. Hooks run inside the issue workspace.
+Use `shell_quote` for values inserted into commands, such as
+`{{ issue.branch_name | shell_quote }}`. The built-in lifecycle presets quote
+paths, repository URLs, branch names, and refspecs this way.

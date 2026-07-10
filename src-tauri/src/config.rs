@@ -21,10 +21,10 @@ pub struct TrackerConfig {
 
 impl Default for TrackerConfig {
     fn default() -> Self {
-        // Zero-config default: the credential-free in-memory mock tracker so a
+        // Zero-config default: the credential-free local demo tracker so a
         // freshly launched app is immediately dispatch-valid with no setup.
         Self {
-            kind: "memory".to_string(),
+            kind: "local".to_string(),
             endpoint: String::new(),
             api_key: None,
             project_slug: "DEMO".to_string(),
@@ -134,7 +134,6 @@ pub struct HooksConfig {
     pub after_create: Option<String>,
     pub before_run: Option<String>,
     pub after_run: Option<String>,
-    pub before_remove: Option<String>,
     pub timeout_ms: u64,
 }
 
@@ -144,24 +143,7 @@ impl Default for HooksConfig {
             after_create: None,
             before_run: None,
             after_run: None,
-            before_remove: None,
             timeout_ms: 60000,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServerConfig {
-    pub port: Option<u16>,
-    pub host: String,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            port: None,
-            host: "127.0.0.1".to_string(),
         }
     }
 }
@@ -173,10 +155,15 @@ pub struct Settings {
     pub polling: PollingConfig,
     pub workspace: WorkspaceConfig,
     pub agent: AgentConfig,
-    #[serde(alias = "kiro", alias = "antigravity", alias = "agy", alias = "agents")]
+    #[serde(
+        rename = "agents",
+        alias = "codex",
+        alias = "kiro",
+        alias = "antigravity",
+        alias = "agy"
+    )]
     pub codex: CodexConfig,
     pub hooks: HooksConfig,
-    pub server: ServerConfig,
     #[serde(skip)]
     pub project_dir: Option<String>,
 }
@@ -185,36 +172,17 @@ impl Settings {
     /// Finalizes settings by resolving environment references (e.g. `$LINEAR_API_KEY`) and expanding paths
     pub fn finalize(&mut self, workflow_dir: &Path) {
         self.project_dir = Some(workflow_dir.to_string_lossy().to_string());
-        // Tracker env resolution
-        if let Some(ref api_key) = self.tracker.api_key {
-            self.tracker.api_key = resolve_env_ref(api_key)
-                .or_else(|| env::var("JIRA_API_KEY").ok())
-                .or_else(|| env::var("JIRA_API_TOKEN").ok())
-                .or_else(|| env::var("LINEAR_API_KEY").ok())
-                .or_else(|| env::var("GITHUB_TOKEN").ok())
-                .or_else(|| env::var("GITHUB_API_KEY").ok())
-                .or_else(|| env::var("GITLAB_TOKEN").ok())
-                .or_else(|| env::var("GITLAB_API_KEY").ok())
-                .or_else(|| env::var("GITLAB_API_TOKEN").ok());
-        } else {
-            self.tracker.api_key = env::var("JIRA_API_KEY")
-                .ok()
-                .or_else(|| env::var("JIRA_API_TOKEN").ok())
-                .or_else(|| env::var("LINEAR_API_KEY").ok())
-                .or_else(|| env::var("GITHUB_TOKEN").ok())
-                .or_else(|| env::var("GITHUB_API_KEY").ok())
-                .or_else(|| env::var("GITLAB_TOKEN").ok())
-                .or_else(|| env::var("GITLAB_API_KEY").ok())
-                .or_else(|| env::var("GITLAB_API_TOKEN").ok());
-        }
+        // Never substitute credentials from another provider. An explicit
+        // `$VAR` that is missing stays missing so validation reports it.
+        self.tracker.api_key = match self.tracker.api_key.as_deref() {
+            Some(api_key) => resolve_env_ref(api_key),
+            None => tracker_api_key_from_env(&self.tracker.kind),
+        };
 
-        if let Some(ref assignee) = self.tracker.assignee {
-            self.tracker.assignee = resolve_env_ref(assignee)
-                .or_else(|| env::var("JIRA_ASSIGNEE").ok())
-                .or_else(|| env::var("LINEAR_ASSIGNEE").ok())
-                .or_else(|| env::var("GITHUB_ASSIGNEE").ok())
-                .or_else(|| env::var("GITLAB_ASSIGNEE").ok());
-        }
+        self.tracker.assignee = match self.tracker.assignee.as_deref() {
+            Some(assignee) => resolve_env_ref(assignee),
+            None => tracker_assignee_from_env(&self.tracker.kind),
+        };
 
         // Normalize the opt-in worker label gate (drop blank entries)
         self.tracker
@@ -227,6 +195,19 @@ impl Settings {
 
         if self.tracker.kind == "gitlab" && self.tracker.endpoint.is_empty() {
             self.tracker.endpoint = "https://gitlab.com".to_string();
+        }
+
+        if (self.tracker.kind == "local" || self.tracker.kind == "memory")
+            && !self.tracker.endpoint.is_empty()
+        {
+            let local_path = expand_path(&self.tracker.endpoint);
+            self.tracker.endpoint = if local_path.is_relative() {
+                workflow_dir.join(local_path)
+            } else {
+                local_path
+            }
+            .to_string_lossy()
+            .to_string();
         }
 
         // Workspace Path resolution
@@ -278,6 +259,7 @@ impl Settings {
 
         if self.tracker.kind != "linear"
             && self.tracker.kind != "jira"
+            && self.tracker.kind != "local"
             && self.tracker.kind != "memory"
             && self.tracker.kind != "github"
             && self.tracker.kind != "gitlab"
@@ -340,15 +322,56 @@ impl Settings {
             return Err("codex.command is empty".to_string());
         }
 
-        if self.codex.protocol != "jsonrpc" && self.codex.protocol != "oneshot" {
+        if self.codex.protocol != "jsonrpc"
+            && self.codex.protocol != "oneshot"
+            && self.codex.protocol != "oneshot-arg"
+        {
             return Err(format!(
-                "Unsupported agent protocol: {}. Must be 'jsonrpc' or 'oneshot'",
+                "Unsupported agent protocol: {}. Must be 'jsonrpc', 'oneshot', or 'oneshot-arg'",
                 self.codex.protocol
             ));
         }
 
+        if self.polling.interval_ms == 0 {
+            return Err("polling.interval_ms must be greater than zero".to_string());
+        }
+
+        if self.agent.max_concurrent_agents == 0 {
+            return Err("agent.max_concurrent_agents must be greater than zero".to_string());
+        }
+
+        if self.agent.max_turns == 0 {
+            return Err("agent.max_turns must be greater than zero".to_string());
+        }
+
+        if self.codex.turn_timeout_ms == 0 {
+            return Err("agents.turn_timeout_ms must be greater than zero".to_string());
+        }
+
         Ok(())
     }
+}
+
+fn tracker_api_key_from_env(kind: &str) -> Option<String> {
+    let names: &[&str] = match kind {
+        "linear" => &["LINEAR_API_KEY"],
+        "jira" => &["JIRA_API_KEY", "JIRA_API_TOKEN"],
+        "github" => &["GITHUB_TOKEN", "GITHUB_API_KEY"],
+        "gitlab" => &["GITLAB_TOKEN", "GITLAB_API_KEY", "GITLAB_API_TOKEN"],
+        _ => &[],
+    };
+    names.iter().find_map(|name| env::var(name).ok())
+}
+
+fn tracker_assignee_from_env(kind: &str) -> Option<String> {
+    let name = match kind {
+        "linear" => "LINEAR_ASSIGNEE",
+        "jira" => "JIRA_ASSIGNEE",
+        "github" => "GITHUB_ASSIGNEE",
+        "gitlab" => "GITLAB_ASSIGNEE",
+        _ => return None,
+    };
+    env::var(name).ok()
 }
 
 /// Resolves environment variable references like `$VAR`

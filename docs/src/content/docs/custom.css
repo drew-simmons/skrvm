@@ -112,7 +112,7 @@ h6 {
   border-left: 2px solid var(--sl-color-accent);
 }
 
-/* Badge styling to match vintage macOS badges or premium labels */
+/* Compact status badge styling */
 .badge {
   background-color: #27272a;
   color: #a855f7;

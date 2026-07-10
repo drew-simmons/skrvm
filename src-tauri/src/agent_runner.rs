@@ -4,9 +4,9 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 /// Represents an event emitted by the agent runner during execution
@@ -29,6 +29,68 @@ pub struct TokenDelta {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub total_tokens: i64,
+}
+
+pub struct AgentRunRequest {
+    pub issue: Issue,
+    pub workspace: PathBuf,
+    pub settings: Settings,
+    pub prompt_template: String,
+    pub attempt: usize,
+    pub operator_instruction: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Ineligible,
+    Terminal,
+}
+
+impl StopReason {
+    pub fn error_code(self) -> &'static str {
+        match self {
+            Self::Ineligible => "agent_stopped_ineligible",
+            Self::Terminal => "agent_stopped_terminal",
+        }
+    }
+}
+
+fn forward_output<R>(
+    reader: R,
+    stream: &'static str,
+    issue_id: String,
+    tx: mpsc::Sender<AgentUpdate>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let message = if line.chars().count() > 4000 {
+                format!(
+                    "[{}] {}…",
+                    stream,
+                    line.chars().take(4000).collect::<String>()
+                )
+            } else {
+                format!("[{}] {}", stream, line)
+            };
+            tx.send(AgentUpdate {
+                issue_id: issue_id.clone(),
+                event: "agent_output".to_string(),
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                pid: None,
+                session_id: None,
+                thread_id: None,
+                turn_id: None,
+                turn_count: 0,
+                message: Some(message),
+                token_delta: None,
+            })
+            .await
+            .ok();
+        }
+    });
 }
 
 /// Executes before/after shell hooks inside the workspace directory
@@ -65,6 +127,10 @@ pub async fn run_hook(script: &str, cwd: &Path, timeout_ms: u64) -> Result<(), S
     }
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 pub fn render_hook_script(
     script: &str,
     settings: &Settings,
@@ -72,6 +138,8 @@ pub fn render_hook_script(
     attempt: usize,
 ) -> Result<String, String> {
     let mut jinja_env = minijinja::Environment::new();
+    jinja_env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+    jinja_env.add_filter("shell_quote", shell_quote);
     jinja_env
         .add_template("hook", script)
         .map_err(|e| format!("Hook template error: {}", e))?;
@@ -103,15 +171,20 @@ pub async fn run_issue_hook(
     run_hook(&rendered, cwd, settings.hooks.timeout_ms).await
 }
 
-/// Main entry point to run a single Codex/Kiro/Antigravity (agy) agent session for an issue inside its workspace
+/// Runs one configured coding-agent session for an issue inside its workspace.
 pub async fn run_agent(
-    issue: Issue,
-    workspace: PathBuf,
-    settings: Settings,
-    prompt_template: String,
-    attempt: usize,
+    request: AgentRunRequest,
+    mut stop_rx: watch::Receiver<Option<StopReason>>,
     tx: mpsc::Sender<AgentUpdate>,
 ) -> Result<(), String> {
+    let AgentRunRequest {
+        issue,
+        workspace,
+        settings,
+        prompt_template,
+        attempt,
+        operator_instruction,
+    } = request;
     let issue_id = issue.id.clone();
 
     // 1. Run before_run hook if present
@@ -142,6 +215,7 @@ pub async fn run_agent(
 
     // 2. Build template prompt
     let mut jinja_env = minijinja::Environment::new();
+    jinja_env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
     jinja_env
         .add_template("prompt", &prompt_template)
         .map_err(|e| format!("Jinja template error: {}", e))?;
@@ -153,17 +227,25 @@ pub async fn run_agent(
     let agent_name = match settings.codex.command.as_str() {
         c if c.contains("agy") || c.contains("antigravity") => "Antigravity",
         c if c.contains("kiro") => "Kiro",
+        c if c.contains("claude") => "Claude Code",
+        c if c.contains("pi") => "Pi",
         c if c.contains("codex") => "Codex",
         _ => "Agent",
     };
 
-    let prompt = template
+    let mut prompt = template
         .render(json!({
             "issue": issue,
             "attempt": attempt,
             "agent_name": agent_name,
+            "operator_instruction": operator_instruction.as_deref(),
         }))
         .map_err(|e| format!("Failed to render prompt: {}", e))?;
+
+    if let Some(instruction) = operator_instruction.filter(|value| !value.trim().is_empty()) {
+        prompt.push_str("\n\n### Operator guidance\n\n");
+        prompt.push_str(instruction.trim());
+    }
 
     // 3. Launch the subprocess
     tx.send(AgentUpdate {
@@ -175,33 +257,55 @@ pub async fn run_agent(
         thread_id: None,
         turn_id: None,
         turn_count: 0,
-        message: Some("Launching app-server subprocess".to_string()),
+        message: Some("Launching coding agent subprocess".to_string()),
         token_delta: None,
     })
     .await
     .ok();
 
-    let mut child = Command::new("bash")
-        .args(["-c", &settings.codex.command])
+    let shell_command = if settings.codex.protocol == "oneshot-arg" {
+        format!("exec {} \"$1\"", settings.codex.command)
+    } else {
+        format!("exec {}", settings.codex.command)
+    };
+    let mut command = Command::new("bash");
+    command
+        .args(["-lc", &shell_command, "skrvm-agent"])
         .current_dir(&workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if settings.codex.protocol == "oneshot-arg" {
+        command.arg(&prompt);
+    }
+
+    let mut child = command
         .spawn()
         .map_err(|e| format!("Failed to start agent command: {}", e))?;
 
     let pid = child.id();
-    if settings.codex.protocol == "oneshot" {
+    if let Some(stderr) = child.stderr.take() {
+        forward_output(stderr, "stderr", issue_id.clone(), tx.clone());
+    }
+
+    if settings.codex.protocol == "oneshot" || settings.codex.protocol == "oneshot-arg" {
         let mut stdin = child.stdin.take().ok_or("Failed to capture child stdin")?;
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|e| format!("Failed to write prompt to one-shot agent: {}", e))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("Failed to flush one-shot agent stdin: {}", e))?;
+        if settings.codex.protocol == "oneshot" {
+            stdin
+                .write_all(prompt.as_bytes())
+                .await
+                .map_err(|e| format!("Failed to write prompt to one-shot agent: {}", e))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("Failed to flush one-shot agent stdin: {}", e))?;
+        }
         drop(stdin);
+
+        if let Some(stdout) = child.stdout.take() {
+            forward_output(stdout, "stdout", issue_id.clone(), tx.clone());
+        }
 
         tx.send(AgentUpdate {
             issue_id: issue_id.clone(),
@@ -219,12 +323,22 @@ pub async fn run_agent(
         .ok();
 
         let turn_timeout = Duration::from_millis(settings.codex.turn_timeout_ms);
-        let status = match timeout(turn_timeout, child.wait()).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(format!("One-shot agent execution failed: {}", e)),
-            Err(_) => {
+        let status = tokio::select! {
+            result = timeout(turn_timeout, child.wait()) => match result {
+                Ok(Ok(status)) => status,
+                Ok(Err(e)) => return Err(format!("One-shot agent execution failed: {}", e)),
+                Err(_) => {
+                    child.kill().await.ok();
+                    return Err("One-shot agent execution timed out".to_string());
+                }
+            },
+            changed = stop_rx.changed() => {
                 child.kill().await.ok();
-                return Err("One-shot agent execution timed out".to_string());
+                let reason = changed
+                    .ok()
+                    .and_then(|_| *stop_rx.borrow())
+                    .unwrap_or(StopReason::Ineligible);
+                return Err(reason.error_code().to_string());
             }
         };
 
@@ -294,7 +408,13 @@ pub async fn run_agent(
         write_json_rpc(&mut stdin, &init_req).await?;
 
         // Await response 1
-        let init_res = read_next_response(&mut reader, "initialization").await?;
+        let init_res = read_next_response(
+            &mut reader,
+            "initialization",
+            settings.codex.read_timeout_ms,
+            &mut stop_rx,
+        )
+        .await?;
 
         if init_res["error"].is_object() {
             return Err(format!("Initialize error: {}", init_res["error"]));
@@ -308,6 +428,7 @@ pub async fn run_agent(
         write_json_rpc(&mut stdin, &initialized_notify).await?;
 
         // 4b. Start Thread
+        let dynamic_tools = dynamic_tools(&settings);
         let thread_req = json!({
             "method": "thread/start",
             "id": 2,
@@ -315,59 +436,20 @@ pub async fn run_agent(
                 "approvalPolicy": settings.codex.approval_policy,
                 "sandbox": settings.codex.thread_sandbox,
                 "cwd": workspace.to_string_lossy().to_string(),
-                "dynamicTools": [
-                    {
-                        "name": "linear_graphql",
-                        "description": "Execute a raw GraphQL query or mutation against Linear using Skrvm's configured auth.",
-                        "inputSchema": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["query"],
-                            "properties": {
-                                "query": {
-                                    "type": "string",
-                                    "description": "GraphQL query or mutation document to execute against Linear."
-                                },
-                                "variables": {
-                                    "type": ["object", "null"],
-                                    "description": "Optional GraphQL variables object.",
-                                    "additionalProperties": true
-                                }
-                            }
-                        }
-                    },
-                    {
-                        "name": "gitlab_api",
-                        "description": "Execute a REST API call against GitLab APIs (REST or GraphQL) using Skrvm's configured GitLab auth.",
-                        "inputSchema": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["path"],
-                            "properties": {
-                                "method": {
-                                    "type": "string",
-                                    "description": "HTTP method (GET, POST, PUT, DELETE, etc.). Defaults to GET."
-                                },
-                                "path": {
-                                    "type": "string",
-                                    "description": "GitLab API path suffix, e.g. 'projects/123/merge_requests' or 'user'."
-                                },
-                                "body": {
-                                    "type": ["object", "null"],
-                                    "description": "Optional request body object for POST/PUT requests.",
-                                    "additionalProperties": true
-                                }
-                            }
-                        }
-                    }
-                ]
+                "dynamicTools": dynamic_tools
             }
         });
 
         write_json_rpc(&mut stdin, &thread_req).await?;
 
         // Await response 2
-        let thread_res = read_next_response(&mut reader, "thread creation").await?;
+        let thread_res = read_next_response(
+            &mut reader,
+            "thread creation",
+            settings.codex.read_timeout_ms,
+            &mut stop_rx,
+        )
+        .await?;
 
         let thread_id = thread_res["result"]["thread"]["id"]
             .as_str()
@@ -396,7 +478,13 @@ pub async fn run_agent(
         write_json_rpc(&mut stdin, &turn_req).await?;
 
         // Await response 3
-        let turn_res = read_next_response(&mut reader, "turn start").await?;
+        let turn_res = read_next_response(
+            &mut reader,
+            "turn start",
+            settings.codex.read_timeout_ms,
+            &mut stop_rx,
+        )
+        .await?;
 
         let turn_id = turn_res["result"]["turn"]["id"]
             .as_str()
@@ -424,36 +512,44 @@ pub async fn run_agent(
         // 6. Streaming turn reader loop
         let turn_count = 1;
         let turn_timeout = Duration::from_millis(settings.codex.turn_timeout_ms);
+        let turn_started = std::time::Instant::now();
         let mut last_activity = std::time::Instant::now();
 
         loop {
+            if turn_started.elapsed() > turn_timeout {
+                return Err("Turn execution timed out".to_string());
+            }
+            if settings.codex.stall_timeout_ms > 0
+                && last_activity.elapsed() > Duration::from_millis(settings.codex.stall_timeout_ms)
+            {
+                return Err("Agent produced no output before the stall timeout".to_string());
+            }
+
             // Read next line with timeout
-            let read_fut = reader.next_line();
-            let line_res = match timeout(Duration::from_millis(1000), read_fut).await {
-                Ok(Ok(Some(line))) => {
-                    last_activity = std::time::Instant::now();
-                    Ok(Some(line))
-                }
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(e)) => Err(format!("Read stream error: {}", e)),
-                Err(_) => {
-                    // Read timeout (1s) is normal, we check stall timeout and turn timeout
-                    if last_activity.elapsed() > turn_timeout {
-                        return Err("Turn execution timed out".to_string());
+            let line_res = tokio::select! {
+                result = timeout(Duration::from_millis(1000), reader.next_line()) => {
+                    match result {
+                        Ok(Ok(Some(line))) => {
+                            last_activity = std::time::Instant::now();
+                            Ok(Some(line))
+                        }
+                        Ok(Ok(None)) => Ok(None),
+                        Ok(Err(e)) => Err(format!("Read stream error: {}", e)),
+                        Err(_) => Ok(Some(String::new())),
                     }
-                    Ok(Some(String::new()))
+                }
+                changed = stop_rx.changed() => {
+                    let reason = changed
+                        .ok()
+                        .and_then(|_| *stop_rx.borrow())
+                        .unwrap_or(StopReason::Ineligible);
+                    return Err(reason.error_code().to_string());
                 }
             };
 
             let line = match line_res? {
                 Some(line) => line,
-                None => {
-                    println!(
-                        "[Runner] Stdio stream closed for issue {}",
-                        issue.identifier
-                    );
-                    break;
-                }
+                None => return Err("App-server exited before completing the turn".to_string()),
             };
 
             if line.trim().is_empty() {
@@ -615,7 +711,7 @@ pub async fn run_agent(
                             let path = arguments["path"].as_str().unwrap_or("");
                             let body = arguments["body"].clone();
 
-                            match execute_gitlab_api(method, path, body).await {
+                            match execute_gitlab_api(&settings, method, path, body).await {
                                 Ok(output) => json!({
                                     "success": true,
                                     "output": output,
@@ -686,6 +782,39 @@ pub async fn run_agent(
     Ok(())
 }
 
+fn dynamic_tools(settings: &Settings) -> Vec<serde_json::Value> {
+    match settings.tracker.kind.as_str() {
+        "linear" => vec![json!({
+            "name": "linear_graphql",
+            "description": "Execute a GraphQL request against the configured Linear workspace.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "variables": { "type": ["object", "null"], "additionalProperties": true }
+                }
+            }
+        })],
+        "gitlab" => vec![json!({
+            "name": "gitlab_api",
+            "description": "Execute a REST request against the configured GitLab instance.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                    "method": { "type": "string" },
+                    "path": { "type": "string" },
+                    "body": { "type": ["object", "null"], "additionalProperties": true }
+                }
+            }
+        })],
+        _ => Vec::new(),
+    }
+}
+
 /// Helper to write line-delimited JSON-RPC message to process stdin
 async fn write_json_rpc(
     stdin: &mut tokio::process::ChildStdin,
@@ -711,13 +840,25 @@ async fn write_json_rpc(
 async fn read_next_response(
     reader: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     context: &str,
+    timeout_ms: u64,
+    stop_rx: &mut watch::Receiver<Option<StopReason>>,
 ) -> Result<serde_json::Value, String> {
     loop {
-        let line = reader
-            .next_line()
-            .await
-            .map_err(|e| format!("{} read failed: {}", context, e))?
-            .ok_or_else(|| format!("App-server exited during {}", context))?;
+        let line = tokio::select! {
+            result = timeout(Duration::from_millis(timeout_ms.max(1)), reader.next_line()) => {
+                result
+                    .map_err(|_| format!("App-server timed out during {}", context))?
+                    .map_err(|e| format!("{} read failed: {}", context, e))?
+                    .ok_or_else(|| format!("App-server exited during {}", context))?
+            }
+            changed = stop_rx.changed() => {
+                let reason = changed
+                    .ok()
+                    .and_then(|_| *stop_rx.borrow())
+                    .unwrap_or(StopReason::Ineligible);
+                return Err(reason.error_code().to_string());
+            }
+        };
 
         if line.trim().is_empty() {
             continue;
@@ -815,22 +956,25 @@ async fn execute_linear_graphql(
 
 /// Runs standard GitLab REST API calls using Skrvm's configured GitLab credentials
 async fn execute_gitlab_api(
+    settings: &Settings,
     method: &str,
     path: &str,
     body: serde_json::Value,
 ) -> Result<String, String> {
     let client = reqwest::Client::new();
 
-    let gitlab_token = std::env::var("GITLAB_TOKEN")
-        .or_else(|_| std::env::var("GITLAB_TOKEN"))
-        .or_else(|_| std::env::var("PRIVATE_TOKEN"))
-        .map_err(|_| {
-            "GitLab API Token is missing. Export GITLAB_TOKEN or GITLAB_TOKEN in the environment."
-                .to_string()
-        })?;
+    let gitlab_token = settings
+        .tracker
+        .api_key
+        .as_deref()
+        .ok_or("GitLab API token is missing")?;
 
-    let gitlab_endpoint = std::env::var("GITLAB_API_ENDPOINT")
-        .unwrap_or_else(|_| "https://gitlab.com/api/v4".to_string());
+    let endpoint = settings.tracker.endpoint.trim_end_matches('/');
+    let gitlab_endpoint = if endpoint.ends_with("/api/v4") {
+        endpoint.to_string()
+    } else {
+        format!("{}/api/v4", endpoint)
+    };
 
     let mut clean_path = path.trim();
     if clean_path.starts_with('/') {
@@ -842,14 +986,19 @@ async fn execute_gitlab_api(
     let method_type = match method.to_uppercase().as_str() {
         "POST" => reqwest::Method::POST,
         "PUT" => reqwest::Method::PUT,
+        "PATCH" => reqwest::Method::PATCH,
         "DELETE" => reqwest::Method::DELETE,
         _ => reqwest::Method::GET,
     };
 
     let mut req = client
         .request(method_type, &url)
-        .header("PRIVATE-TOKEN", gitlab_token)
         .header("Content-Type", "application/json");
+    if gitlab_token.starts_with("Bearer ") {
+        req = req.header("Authorization", gitlab_token);
+    } else {
+        req = req.header("PRIVATE-TOKEN", gitlab_token);
+    }
 
     if body.is_object() {
         req = req.json(&body);
@@ -919,6 +1068,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_render_hook_script_shell_quotes_tracker_values() {
+        let mut settings = Settings::default();
+        settings.project_dir = Some("/tmp/project's root".to_string());
+        let mut issue = test_issue();
+        issue.branch_name = Some("feature/test; echo pwn".to_string());
+
+        let rendered = render_hook_script(
+            "git clone {{ project_dir | shell_quote }} . && git switch -c {{ issue.branch_name | shell_quote }}",
+            &settings,
+            &issue,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rendered,
+            r#"git clone '/tmp/project'"'"'s root' . && git switch -c 'feature/test; echo pwn'"#
+        );
+    }
+
     #[tokio::test]
     async fn test_execute_gitlab_api() {
         use tokio::io::AsyncReadExt;
@@ -945,15 +1115,23 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         });
 
-        // Setup env variables for test
-        std::env::set_var("GITLAB_TOKEN", "mock-test-token");
-        std::env::set_var(
-            "GITLAB_API_ENDPOINT",
-            format!("http://127.0.0.1:{}/api/v4", port),
-        );
+        let settings = Settings {
+            tracker: crate::config::TrackerConfig {
+                kind: "gitlab".to_string(),
+                endpoint: format!("http://127.0.0.1:{}", port),
+                api_key: Some("mock-test-token".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
-        let res =
-            execute_gitlab_api("POST", "projects/123/issues", json!({"title": "hello"})).await;
+        let res = execute_gitlab_api(
+            &settings,
+            "POST",
+            "projects/123/issues",
+            json!({"title": "hello"}),
+        )
+        .await;
         assert!(res.is_ok());
         let body = res.unwrap();
         assert_eq!(body, "{\"status\":\"created\"}");
@@ -1022,8 +1200,20 @@ echo '{"method":"turn/completed","params":{"usage":{"input_tokens":120,"output_t
         let prompt_template =
             "You are a helpful coding assistant. Solve this issue: {{ issue.title }}".to_string();
 
-        let runner_res =
-            run_agent(issue, workspace.clone(), settings, prompt_template, 0, tx).await;
+        let (_stop_tx, stop_rx) = watch::channel(None);
+        let runner_res = run_agent(
+            AgentRunRequest {
+                issue,
+                workspace: workspace.clone(),
+                settings,
+                prompt_template,
+                attempt: 0,
+                operator_instruction: None,
+            },
+            stop_rx,
+            tx,
+        )
+        .await;
 
         assert!(runner_res.is_ok());
 
@@ -1114,8 +1304,20 @@ echo '{"method":"turn/completed","params":{"usage":{"input_tokens":120,"output_t
         let prompt_template =
             "You are a helpful coding assistant. Solve this issue: {{ issue.title }}".to_string();
 
-        let runner_res =
-            run_agent(issue, workspace.clone(), settings, prompt_template, 0, tx).await;
+        let (_stop_tx, stop_rx) = watch::channel(None);
+        let runner_res = run_agent(
+            AgentRunRequest {
+                issue,
+                workspace: workspace.clone(),
+                settings,
+                prompt_template,
+                attempt: 0,
+                operator_instruction: None,
+            },
+            stop_rx,
+            tx,
+        )
+        .await;
 
         assert!(runner_res.is_ok());
 
@@ -1198,8 +1400,20 @@ exit 0
         let prompt_template =
             "You are a helpful coding assistant. Solve this issue: {{ issue.title }}".to_string();
 
-        let runner_res =
-            run_agent(issue, workspace.clone(), settings, prompt_template, 0, tx).await;
+        let (_stop_tx, stop_rx) = watch::channel(None);
+        let runner_res = run_agent(
+            AgentRunRequest {
+                issue,
+                workspace: workspace.clone(),
+                settings,
+                prompt_template,
+                attempt: 0,
+                operator_instruction: None,
+            },
+            stop_rx,
+            tx,
+        )
+        .await;
 
         assert!(runner_res.is_ok());
 
@@ -1214,6 +1428,47 @@ exit 0
         assert!(events.iter().any(|e| e.event == "turn_completed"));
 
         // Cleanup
+        std::fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[tokio::test]
+    async fn test_run_agent_stops_cancelled_process() {
+        let workspace = std::env::temp_dir().join(format!(
+            "skrvm_agent_cancel_test_{}",
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut settings = Settings::default();
+        settings.codex.command = "sleep 30".to_string();
+        settings.codex.protocol = "oneshot".to_string();
+        settings.workspace.root = workspace.to_string_lossy().to_string();
+
+        let (tx, _rx) = mpsc::channel(100);
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let task = tokio::spawn(run_agent(
+            AgentRunRequest {
+                issue: test_issue(),
+                workspace: workspace.clone(),
+                settings,
+                prompt_template: "Work on {{ issue.title }}".to_string(),
+                attempt: 0,
+                operator_instruction: None,
+            },
+            stop_rx,
+            tx,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop_tx.send(Some(StopReason::Terminal)).unwrap();
+
+        let error = timeout(Duration::from_secs(2), task)
+            .await
+            .expect("runner did not stop")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, StopReason::Terminal.error_code());
+
         std::fs::remove_dir_all(&workspace).ok();
     }
 }

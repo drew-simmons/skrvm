@@ -1,9 +1,9 @@
 ---
-title: Skrvm Orchestrator
-description: State-of-the-art desktop coding agent orchestrator built on Tauri, React 19, TypeScript, and Rust.
+title: Skrvm
+description: A local desktop scheduler for coding agents.
 template: splash
 hero:
-  tagline: Transform standard issue trackers into secure, automated, high-trust background coding workflows.
+  tagline: Turn tracker issues into isolated coding-agent runs.
   image:
     file: ../../assets/logo.png
   actions:
@@ -11,7 +11,7 @@ hero:
       link: ./guides/getting-started/
       icon: right-arrow
       variant: primary
-    - text: Explore WORKFLOW.md
+    - text: Configure WORKFLOW.md
       link: ./guides/configuration/
       icon: document
       variant: minimal
@@ -19,31 +19,28 @@ hero:
 
 import { Card, CardGrid } from "@astrojs/starlight/components";
 
-## Core Capabilities
+## Core capabilities
 
 <CardGrid stagger>
-  <Card title="Hot-Reloaded Workflows" icon="rocket">
-    Dynamically loads settings and MiniJinja prompt templates from a local `WORKFLOW.md`
-    automatically every 1.5 seconds.
+  <Card title="Repository-owned workflow" icon="document">
+    Keep tracker settings, workspace hooks, runtime limits, and the issue prompt in a hot-reloaded
+    `WORKFLOW.md`.
   </Card>
-  <Card title="Surgical Path Safety" icon="shield">
-    Strict directory containment validation ensures background agents operate exclusively within
-    designated workspace sandboxes.
+  <Card title="Five tracker options" icon="seti:json">
+    Use GitHub, GitLab, Linear, Jira, or a file-backed local issue list.
   </Card>
-  <Card title="JSON-RPC Protocol" icon="seti:json">
-    Seamless stdio coordination with Antigravity, Kiro, or Codex coding agents supporting automated
-    command/patch reviews.
+  <Card title="Multiple coding agents" icon="rocket">
+    Run Codex, Claude Code, Kiro, Pi, Antigravity, or a custom non-interactive CLI.
   </Card>
-  <Card title="Operator-in-the-Loop Handoff" icon="user">
-    Suspends execution and shifts tickets to **Human Review** when agents need credentials, dynamic
-    input, or domain decisions.
+  <Card title="Isolated workspaces" icon="shield">
+    Give every issue a stable, validated workspace under one configured root.
   </Card>
-  <Card title="Robust Error Recovery" icon="refresh">
-    Exponential backoff retries handle environment issues and build/test failures by scaling delays
-    up to custom limits.
+  <Card title="Lifecycle control" icon="refresh">
+    Reconcile tracker state, stop ineligible child processes, and retry failures with bounded
+    backoff.
   </Card>
-  <Card title="Advanced Concurrency & Scheduling" icon="setting">
-    Controls state-level concurrency slots, respects ticket ranking weights, and blocks execution on
-    upstream ticket dependencies.
+  <Card title="Operator visibility" icon="user">
+    Inspect active runs, logs, token reports, blocked work, and archived session history from the
+    desktop dashboard.
   </Card>
 </CardGrid>

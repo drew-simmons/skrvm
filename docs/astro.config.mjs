@@ -9,7 +9,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: "Skrvm Orchestrator",
-      tagline: "State-of-the-art desktop coding agent orchestrator",
+      tagline: "Local desktop scheduler for coding agents",
       logo: {
         src: "./src/assets/logo.png",
       },

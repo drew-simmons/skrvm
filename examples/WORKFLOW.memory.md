@@ -1,10 +1,10 @@
 ---
-# Skrvm Memory (Offline Mock) Workflow Configuration
-# This config allows local offline runs with zero credentials, using mock issues.
+# Skrvm Local Offline Workflow Configuration
+# This config allows local offline runs with zero credentials, using the bundled demo issue.
 
 tracker:
-  # Supported kinds: "linear", "jira", "github", or "memory" (for mock offline testing)
-  kind: "memory"
+  # Use "local" with an empty endpoint for the offline demo.
+  kind: "local"
 
   # Project identifier slug for mock testing (e.g. "DEMO")
   project_slug: "DEMO"
@@ -35,10 +35,11 @@ agent:
   max_retry_backoff_ms: 300000
 
 # Agent Configuration.
-# You can use "agy", "antigravity", "kiro", or "codex" as the block key.
-agy:
+
+agents:
   # Command used by the runner to start the background coding agent.
   command: "./scratch/mock_agent.sh"
+  protocol: "jsonrpc"
 
   # The default thread sandbox security level
   thread_sandbox: "workspace-write"

@@ -1,8 +1,8 @@
 [package]
 name = "skrvm"
 version = "0.7.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Desktop coding-agent orchestrator"
+authors = ["Drew Simmons"]
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -19,7 +19,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -29,5 +28,3 @@ minijinja = { version = "2", features = ["loader"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 base64 = "0.22"
-
-

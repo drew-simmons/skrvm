@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import App from "./App";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -171,93 +171,6 @@ describe("Skrvm Frontend React App", () => {
     expect(screen.getAllByText("150")[0]).toBeInTheDocument(); // Tokens matching at least one token card
   });
 
-  it("should handle TodoMVC sandbox add, delete, and badge filter count operations cleanly in the drawer", async () => {
-    // Mock active state so we have a ticket to select and open drawer
-    const mockState = {
-      poll_interval_ms: 10000,
-      max_concurrent_agents: 2,
-      running: {
-        "running-id": {
-          pid: 12345,
-          identifier: "DEMO-101",
-          issue: {
-            id: "running-id",
-            identifier: "DEMO-101",
-            title: "Implement filter badges",
-            description: "Mock description for badge features",
-            priority: 2,
-            state: "In Progress",
-            branch_name: "feature/demo-badges",
-            url: null,
-            assignee_id: "me",
-            blocked_by: [],
-            labels: [],
-            assigned_to_worker: true,
-            created_at: null,
-            updated_at: null,
-          },
-          worker_host: "127.0.0.1",
-          workspace_path: "/dummy/workspaces/DEMO-101",
-          session_id: "test-sess",
-          last_event: "turn_completed",
-          last_message: "Done turn",
-          last_event_at: "2026-05-30T12:00:00Z",
-          input_tokens: 100,
-          output_tokens: 50,
-          total_tokens: 150,
-          turn_count: 5,
-          retry_attempt: 0,
-          started_at: "2026-05-30T12:00:00Z",
-        },
-      },
-      completed: [],
-      claimed: ["running-id"],
-      blocked: {},
-      retry_attempts: {},
-      codex_totals: {
-        input_tokens: 0,
-        output_tokens: 0,
-        total_tokens: 0,
-        seconds_running: 0.0,
-      },
-      last_error: null,
-    };
-
-    vi.mocked(invoke).mockResolvedValue(mockState);
-
-    await act(async () => {
-      render(<App />);
-    });
-
-    // Select the card to open the drawer
-    const card = screen.getByText("Implement filter badges");
-    await act(async () => {
-      fireEvent.click(card);
-    });
-
-    // Verify initial TodoMVC states are now visible in the drawer
-    expect(screen.getByText("React • TodoMVC (Sandbox)")).toBeInTheDocument();
-    expect(screen.getByText("Milk")).toBeInTheDocument();
-    expect(screen.getByText("Apples")).toBeInTheDocument();
-
-    // Add a new todo item
-    const input = screen.getByPlaceholderText("What needs to be done?");
-    await act(async () => {
-      fireEvent.change(input, { target: { value: "Buy Bread" } });
-    });
-
-    const form = input.closest("form");
-    await act(async () => {
-      fireEvent.submit(form!);
-    });
-
-    // Bread should now render on screen
-    expect(screen.getByText("Buy Bread")).toBeInTheDocument();
-
-    // Check count in filter badge
-    expect(screen.getByText("3 items left")).toBeInTheDocument();
-  });
-
   it("should dynamically parse and render markdown checklists for non-demo issues and hide the sandbox", async () => {
     const mockState = {
       poll_interval_ms: 10000,
@@ -332,9 +245,6 @@ describe("Skrvm Frontend React App", () => {
     expect(screen.getByText("Read files")).toBeInTheDocument();
     expect(screen.getByText("Analyze styles")).toBeInTheDocument();
     expect(screen.getByText("Code dynamic list")).toBeInTheDocument();
-
-    // 3. Verify TodoMVC sandbox is NOT rendered
-    expect(screen.queryByText("React • TodoMVC (Sandbox)")).not.toBeInTheDocument();
   });
 
   it("should open the guided setup wizard and drive team-profile scoping defaults", async () => {
@@ -390,22 +300,35 @@ describe("Skrvm Frontend React App", () => {
 
     // Step 1: Team Profile is shown
     expect(screen.getByText("Team Profile")).toBeInTheDocument();
-    expect(screen.getByText("Solo")).toBeInTheDocument();
-    expect(screen.getByText("Large Org")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Solo/ })).toBeInTheDocument();
+    const largeOrgButton = screen.getByRole("button", { name: /Large Org/ });
+    expect(largeOrgButton).toHaveAttribute("aria-pressed", "false");
 
     // Selecting the Large Org profile recommends the opt-in label gate
     await act(async () => {
-      fireEvent.click(screen.getByText("Large Org"));
+      fireEvent.click(largeOrgButton);
     });
+    expect(largeOrgButton).toHaveAttribute("aria-pressed", "true");
 
     // Advance to the Tracker step and confirm the required-labels gate field exists
     await act(async () => {
       fireEvent.click(screen.getByText("Next →"));
     });
     expect(screen.getByText("Issue Tracker")).toBeInTheDocument();
-    const labelInput = screen.getByPlaceholderText("e.g. skrvm, automate") as HTMLInputElement;
+    const labelInput = screen.getByLabelText("Required Labels (opt-in gate)") as HTMLInputElement;
     // Large profile pre-fills the gate with "skrvm"
     expect(labelInput.value).toBe("skrvm");
+
+    // Step 3 exposes the supported built-in agent presets.
+    await waitFor(() => expect(screen.getByText("Next →")).not.toBeDisabled());
+    await act(async () => {
+      fireEvent.click(screen.getByText("Next →"));
+    });
+    expect(screen.getByRole("button", { name: /Codex/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Claude Code/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Kiro CLI/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Pi/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Antigravity/ })).toBeInTheDocument();
   });
 });
 

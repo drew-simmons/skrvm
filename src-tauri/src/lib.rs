@@ -53,23 +53,20 @@ async fn reload_workflow(state: State<'_, AppState>) -> Result<config::Settings,
 }
 
 #[tauri::command]
-fn unblock_issue(issue_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let mut o_state = state
+fn unblock_issue(
+    issue_id: String,
+    instruction: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
         .orchestrator
-        .state
-        .write()
-        .map_err(|e| format!("Failed to write state lock: {}", e))?;
-
-    if o_state.blocked.remove(&issue_id).is_some() {
-        o_state.claimed.remove(&issue_id);
-        println!(
-            "[Orchestrator] User manually unblocked and released claim for issue {}",
-            issue_id
-        );
-        Ok(())
-    } else {
-        Err("Issue is not currently in a blocked state".to_string())
-    }
+        .unblock_issue(&issue_id, instruction)
+        .map(|_| {
+            println!(
+                "[Orchestrator] Operator released blocked issue {} for another run",
+                issue_id
+            );
+        })
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -304,6 +301,34 @@ fn read_session_header(file_path: &Path) -> Option<SessionHistoryEntry> {
     None
 }
 
+fn is_allowed_history_file(path: &Path, workspace_root: &Path, archive_dir: &Path) -> bool {
+    if path
+        .extension()
+        .is_none_or(|extension| extension != "jsonl")
+    {
+        return false;
+    }
+    let Ok(canonical_path) = path.canonicalize() else {
+        return false;
+    };
+
+    if let Ok(canonical_archive) = archive_dir.canonicalize() {
+        if canonical_path.starts_with(canonical_archive) {
+            return true;
+        }
+    }
+
+    let Ok(canonical_root) = workspace_root.canonicalize() else {
+        return false;
+    };
+    let Ok(relative) = canonical_path.strip_prefix(canonical_root) else {
+        return false;
+    };
+    relative
+        .components()
+        .any(|component| component.as_os_str() == "history")
+}
+
 #[tauri::command]
 fn get_session_histories(state: State<'_, AppState>) -> Result<Vec<SessionHistoryEntry>, String> {
     let settings = {
@@ -317,6 +342,7 @@ fn get_session_histories(state: State<'_, AppState>) -> Result<Vec<SessionHistor
 
     let mut entries = Vec::new();
     let mut seen_sessions = HashSet::new();
+    let archive_dir = orchestrator::get_archive_dir();
 
     // 1. Scan workspaces
     let workspace_root = Path::new(&settings.workspace.root);
@@ -330,9 +356,7 @@ fn get_session_histories(state: State<'_, AppState>) -> Result<Vec<SessionHistor
                         if let Ok(files) = std::fs::read_dir(&history_dir) {
                             for file_entry in files.flatten() {
                                 let path = file_entry.path();
-                                if path.is_file()
-                                    && path.extension().is_some_and(|ext| ext == "jsonl")
-                                {
+                                if is_allowed_history_file(&path, workspace_root, &archive_dir) {
                                     if let Some(entry) = read_session_header(&path) {
                                         if seen_sessions.insert(entry.session_id.clone()) {
                                             entries.push(entry);
@@ -348,12 +372,11 @@ fn get_session_histories(state: State<'_, AppState>) -> Result<Vec<SessionHistor
     }
 
     // 2. Scan central archive
-    let archive_dir = orchestrator::get_archive_dir();
     if archive_dir.exists() {
         if let Ok(files) = std::fs::read_dir(&archive_dir) {
             for file_entry in files.flatten() {
                 let path = file_entry.path();
-                if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+                if is_allowed_history_file(&path, workspace_root, &archive_dir) {
                     if let Some(entry) = read_session_header(&path) {
                         if seen_sessions.insert(entry.session_id.clone()) {
                             entries.push(entry);
@@ -371,26 +394,22 @@ fn get_session_histories(state: State<'_, AppState>) -> Result<Vec<SessionHistor
 }
 
 #[tauri::command]
-fn get_session_transcript(file_path: String) -> Result<Vec<serde_json::Value>, String> {
+fn get_session_transcript(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>, String> {
     let path = Path::new(&file_path);
-    if !path.exists() {
-        return Err(format!("Transcript file does not exist: {}", file_path));
-    }
-
-    // Security check: must be either inside the configured workspace root or inside the central archive directory
-    let canonical_path = path
-        .canonicalize()
-        .map_err(|e| format!("Invalid path: {}", e))?;
-    let archive_dir = orchestrator::get_archive_dir()
-        .canonicalize()
-        .unwrap_or(orchestrator::get_archive_dir());
-
-    let is_in_archive = canonical_path.starts_with(&archive_dir);
-    let is_in_history = canonical_path
-        .components()
-        .any(|c| c.as_os_str() == "history");
-
-    if !is_in_archive && !is_in_history {
+    let settings = state
+        .orchestrator
+        .workflow_store
+        .read()
+        .map_err(|e| format!("Failed to read workflow store: {}", e))?
+        .get_current()
+        .map(|workflow| workflow.config)
+        .unwrap_or_default();
+    let workspace_root = Path::new(&settings.workspace.root);
+    let archive_dir = orchestrator::get_archive_dir();
+    if !is_allowed_history_file(path, workspace_root, &archive_dir) {
         return Err("Access denied: path is outside permitted history directories".to_string());
     }
 
@@ -426,7 +445,10 @@ fn verify_workspace_setup(project_dir: String, workspace_root: String) -> Result
         return Err("Project directory is not a git repository (missing .git folder)".to_string());
     }
 
-    let w_path = Path::new(&workspace_root);
+    let mut settings = config::Settings::default();
+    settings.workspace.root = workspace_root;
+    settings.finalize(p_path);
+    let w_path = Path::new(&settings.workspace.root);
     if !w_path.exists() {
         if let Err(e) = std::fs::create_dir_all(w_path) {
             return Err(format!(
@@ -462,6 +484,11 @@ fn verify_workspace_setup(project_dir: String, workspace_root: String) -> Result
             );
         }
     }
+
+    let validation_dir = w_path.join(".skrvm-path-validation");
+    path_safety::validate_workspace_cwd(&validation_dir, w_path)?;
+    std::fs::remove_dir(&validation_dir)
+        .map_err(|e| format!("Failed to clean up workspace validation directory: {}", e))?;
 
     Ok(())
 }
@@ -544,15 +571,15 @@ sleep 2
 echo '{"method":"turn/completed","params":{"usage":{"input_tokens":120,"output_tokens":80}}}'
 "#;
 
-/// Default WORKFLOW.md seeded on first run. Uses the credential-free `memory`
+/// Default WORKFLOW.md seeded on first run. Uses the credential-free `local`
 /// tracker and the bundled mock agent so the dashboard shows a live run with
 /// zero setup. `{MOCK_AGENT_PATH}` is replaced with the absolute script path.
 const DEFAULT_WORKFLOW_TEMPLATE: &str = r#"---
 # Skrvm zero-config demo workflow (auto-generated on first run).
-# It runs entirely offline using the in-memory mock tracker and a bundled mock
+# It runs entirely offline using the local demo tracker and a bundled mock
 # agent. Open the in-app Setup wizard to connect a real tracker and coding agent.
 tracker:
-  kind: "memory"
+  kind: "local"
   project_slug: "DEMO"
   active_states:
     - "Todo"
@@ -566,8 +593,9 @@ agent:
   team_profile: "solo"
   max_concurrent_agents: 2
   max_turns: 5
-agy:
+agents:
   command: "{MOCK_AGENT_PATH}"
+  protocol: "jsonrpc"
   thread_sandbox: "workspace-write"
 ---
 
@@ -588,7 +616,7 @@ resolve ticket **{{ issue.identifier }}**.
 
 /// Writes the bundled mock agent and a zero-config `WORKFLOW.md` next to it.
 /// Returns the path to the seeded workflow file. Best-effort: any IO failure is
-/// surfaced to the caller so it can keep operating with in-memory defaults.
+/// surfaced to the caller so it can keep operating with local defaults.
 fn bootstrap_zero_config(workflow_path: &Path) -> Result<(), String> {
     let dir = workflow_path
         .parent()
@@ -624,7 +652,6 @@ fn bootstrap_zero_config(workflow_path: &Path) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // Locate WORKFLOW.md in CWD, with fallback to src-tauri/WORKFLOW.md
             let current_dir = std::env::current_dir()
@@ -656,7 +683,7 @@ pub fn run() {
             }
 
             // Zero-config batteries-included: if no workflow file exists anywhere,
-            // seed a working offline demo (memory tracker + bundled mock agent)
+            // seed a working offline demo (local tracker + bundled mock agent)
             // so the app runs immediately with no credentials or external CLI.
             if !workflow_path.exists() {
                 let seed_path = current_dir.join("WORKFLOW.md");
@@ -722,9 +749,6 @@ pub fn run() {
             get_session_histories,
             get_session_transcript,
             detect_local_git_info,
-            orchestrator::get_sdd_state,
-            orchestrator::save_sdd_state,
-            orchestrator::trigger_sdd_step,
             verify_workspace_setup,
             test_tracker_connection,
             verify_agent_command,
@@ -744,7 +768,7 @@ mod tests {
         // A freshly defaulted Settings must be dispatch-valid with no credentials
         // so the app is batteries-included out of the box.
         let settings = config::Settings::default();
-        assert_eq!(settings.tracker.kind, "memory");
+        assert_eq!(settings.tracker.kind, "local");
         assert!(
             settings.validate().is_ok(),
             "default settings failed validation: {:?}",
@@ -777,7 +801,7 @@ mod tests {
         // the agent command must point at the bundled mock agent.
         let content = std::fs::read_to_string(&workflow_path).unwrap();
         let workflow = parse_workflow(&content, &workflow_path).unwrap();
-        assert_eq!(workflow.config.tracker.kind, "memory");
+        assert_eq!(workflow.config.tracker.kind, "local");
         assert!(workflow
             .config
             .codex
@@ -786,5 +810,31 @@ mod tests {
         assert!(!workflow.prompt_template.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_history_files_must_stay_inside_configured_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "skrvm_history_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let workspace_root = base.join("workspaces");
+        let allowed = workspace_root.join("issue-1/history/run.jsonl");
+        let outside = base.join("outside/history/run.jsonl");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(allowed.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(&allowed, "{}\n").unwrap();
+        std::fs::write(&outside, "{}\n").unwrap();
+
+        assert!(is_allowed_history_file(&allowed, &workspace_root, &archive));
+        assert!(!is_allowed_history_file(
+            &outside,
+            &workspace_root,
+            &archive
+        ));
+
+        std::fs::remove_dir_all(base).ok();
     }
 }

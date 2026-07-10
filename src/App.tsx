@@ -31,7 +31,6 @@ interface RunningEntry {
   pid: number | null;
   identifier: string;
   issue: Issue;
-  worker_host: string | null;
   workspace_path: string | null;
   session_id: string | null;
   last_event: string | null;
@@ -66,7 +65,6 @@ interface CodexTotals {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
-  seconds_running: number;
 }
 
 interface OrchestratorState {
@@ -94,11 +92,49 @@ interface AgentUpdateEvent {
   message: string | null;
 }
 
-interface MiniTodo {
-  id: number;
-  text: string;
-  completed: boolean;
-}
+type AgentPreset = "codex" | "claude" | "kiro" | "pi" | "antigravity";
+type AgentSelection = AgentPreset | "custom";
+
+const AGENT_PRESETS: Record<
+  AgentPreset,
+  { name: string; command: string; protocol: "jsonrpc" | "oneshot-arg"; description: string }
+> = {
+  codex: {
+    name: "Codex",
+    command: "codex app-server",
+    protocol: "jsonrpc",
+    description: "Native app-server integration",
+  },
+  claude: {
+    name: "Claude Code",
+    command: "claude -p --permission-mode acceptEdits",
+    protocol: "oneshot-arg",
+    description: "Non-interactive print mode",
+  },
+  kiro: {
+    name: "Kiro CLI",
+    command: "kiro-cli chat --no-interactive --trust-all-tools",
+    protocol: "oneshot-arg",
+    description: "Non-interactive chat mode",
+  },
+  pi: {
+    name: "Pi",
+    command: "pi -p",
+    protocol: "oneshot-arg",
+    description: "Minimal print mode",
+  },
+  antigravity: {
+    name: "Antigravity",
+    command: "agy --print",
+    protocol: "oneshot-arg",
+    description: "Non-interactive print mode",
+  },
+};
+
+const AGENT_PRESET_ENTRIES = Object.entries(AGENT_PRESETS) as [
+  AgentPreset,
+  (typeof AGENT_PRESETS)[AgentPreset],
+][];
 
 function App() {
   const [orchState, setOrchState] = useState<OrchestratorState | null>(null);
@@ -178,22 +214,19 @@ function App() {
   const [agentMaxTurns, setAgentMaxTurns] = useState<number>(20);
   const [agentMaxRetryBackoff, setAgentMaxRetryBackoff] = useState<number>(300000);
 
-  const [agentSelection, setAgentSelection] = useState<"codex" | "kiro" | "antigravity" | "custom">(
-    "codex",
-  );
+  const [agentSelection, setAgentSelection] = useState<AgentSelection>("codex");
   const [agentCommand, setAgentCommand] = useState<string>("codex app-server");
   const [agentProtocol, setAgentProtocol] = useState<string>("jsonrpc");
   const [agentThreadSandbox, setAgentThreadSandbox] = useState<string>("workspace-write");
   const [agentTurnTimeout, setAgentTurnTimeout] = useState<number>(3600000);
 
   const [hooksAfterCreate, setHooksAfterCreate] = useState<string>(
-    "git clone git@github.com:{{ project_slug }}.git . && git checkout -b skrvm-{{ issue.identifier }}",
+    "git clone {{ project_dir }} . && git switch -c {{ issue.branch_name }}",
   );
   const [hooksBeforeRun, setHooksBeforeRun] = useState<string>("");
   const [hooksAfterRun, setHooksAfterRun] = useState<string>(
-    "git add . && git commit -m 'skrvm: turn progression progress' --allow-empty && git push -u origin HEAD:skrvm-{{ issue.identifier }}",
+    "git add . && git commit -m 'chore(skrvm): agent progress' --allow-empty",
   );
-  const [hooksBeforeRemove, setHooksBeforeRemove] = useState<string>("");
   const [hooksTimeout, setHooksTimeout] = useState<number>(120000);
 
   const [promptTemplate, setPromptTemplate] =
@@ -278,19 +311,13 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
       }
 
       // 2. Auto-detect installed agents in PATH
-      const agentsList = [
-        { key: "codex", cmd: "codex app-server" },
-        { key: "kiro", cmd: "kiro-cli acp" },
-        { key: "antigravity", cmd: "agy --print -" },
-      ];
+      let firstAvailableSelection: AgentPreset | null = null;
 
-      let firstAvailableSelection: "codex" | "kiro" | "antigravity" | null = null;
-
-      for (const agent of agentsList) {
+      for (const [key, agent] of AGENT_PRESET_ENTRIES) {
         try {
-          await invoke("verify_agent_command", { command: agent.cmd });
+          await invoke("verify_agent_command", { command: agent.command });
           if (!firstAvailableSelection) {
-            firstAvailableSelection = agent.key as any;
+            firstAvailableSelection = key;
           }
         } catch {
           // not in path
@@ -299,19 +326,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 
       // If current agentCommand is empty or custom, and we found an available agent, set it
       if (!agentCommand && firstAvailableSelection) {
-        if (firstAvailableSelection === "codex") {
-          setAgentSelection("codex");
-          setAgentCommand("codex app-server");
-          setAgentProtocol("jsonrpc");
-        } else if (firstAvailableSelection === "kiro") {
-          setAgentSelection("kiro");
-          setAgentCommand("kiro-cli acp");
-          setAgentProtocol("jsonrpc");
-        } else if (firstAvailableSelection === "antigravity") {
-          setAgentSelection("antigravity");
-          setAgentCommand("agy --print -");
-          setAgentProtocol("oneshot");
-        }
+        handleAgentSelectionChange(firstAvailableSelection);
       }
     };
 
@@ -485,26 +500,23 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
       setTrackerApiKey("$LINEAR_API_KEY");
       setTrackerActiveStates("Todo, In Progress");
       setTrackerTerminalStates("Done, Cancelled");
-    } else if (kind === "memory") {
+    } else if (kind === "local" || kind === "memory") {
+      setTrackerKind("local");
       setTrackerEndpoint("");
       setTrackerApiKey("");
+      setTrackerProjectSlug("LOCAL");
+      setTrackerAssignee("");
       setTrackerActiveStates("Todo, In Progress");
       setTrackerTerminalStates("Done");
     }
   };
 
   // Auto-populate defaults when agent selection changes
-  const handleAgentSelectionChange = (selection: "codex" | "kiro" | "antigravity" | "custom") => {
+  const handleAgentSelectionChange = (selection: AgentSelection) => {
     setAgentSelection(selection);
-    if (selection === "codex") {
-      setAgentCommand("codex app-server");
-      setAgentProtocol("jsonrpc");
-    } else if (selection === "kiro") {
-      setAgentCommand("kiro-cli acp");
-      setAgentProtocol("jsonrpc");
-    } else if (selection === "antigravity") {
-      setAgentCommand("agy --print -");
-      setAgentProtocol("oneshot");
+    if (selection !== "custom") {
+      setAgentCommand(AGENT_PRESETS[selection].command);
+      setAgentProtocol(AGENT_PRESETS[selection].protocol);
     }
   };
 
@@ -513,31 +525,29 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
     setPresetSelection(preset);
     if (preset === "local_git") {
       setHooksAfterCreate(
-        "git clone {{ project_dir }} . && git checkout -b {{ issue.branch_name }} || (git clone {{ project_dir }} . && git checkout {{ issue.branch_name }})",
+        "git clone {{ project_dir | shell_quote }} . && git switch -c {{ issue.branch_name | shell_quote }}",
       );
       setHooksBeforeRun("");
-      setHooksAfterRun(
-        "git add . && git commit -m 'chore(skrvm): turn progression progress' --allow-empty && git push -u origin HEAD:{{ issue.branch_name }}",
-      );
+      setHooksAfterRun("git add . && git commit -m 'chore(skrvm): agent progress' --allow-empty");
     } else if (preset === "github_remote") {
       setHooksAfterCreate(
-        "git clone git@github.com:{{ project_slug }}.git . && git checkout -b {{ issue.branch_name }}",
+        'git clone {{ ("git@github.com:" ~ project_slug ~ ".git") | shell_quote }} . && git checkout -b {{ issue.branch_name | shell_quote }}',
       );
       setHooksBeforeRun("");
       setHooksAfterRun(
-        "git add . && git commit -m 'chore(skrvm): turn progression progress' --allow-empty && git push -u origin HEAD:{{ issue.branch_name }} && gh pr create --title '{{ issue.title }}' --body 'Automated changes by Skrvm.' --head '{{ issue.branch_name }}' || true",
+        "git add . && git commit -m 'chore(skrvm): agent progress' --allow-empty && git push -u origin {{ (\"HEAD:\" ~ issue.branch_name) | shell_quote }}",
       );
     } else if (preset === "gitlab_remote") {
       setHooksAfterCreate(
-        "git clone git@gitlab.com:{{ project_slug }}.git . && git checkout -b {{ issue.branch_name }}",
+        'git clone {{ ("git@gitlab.com:" ~ project_slug ~ ".git") | shell_quote }} . && git checkout -b {{ issue.branch_name | shell_quote }}',
       );
       setHooksBeforeRun("");
       setHooksAfterRun(
-        "git add . && git commit -m 'chore(skrvm): turn progression progress' --allow-empty && git push -u origin HEAD:{{ issue.branch_name }} && glab mr create --title '{{ issue.title }}' --description 'Automated changes by Skrvm.' --source-branch '{{ issue.branch_name }}' || true",
+        "git add . && git commit -m 'chore(skrvm): agent progress' --allow-empty && git push -u origin {{ (\"HEAD:\" ~ issue.branch_name) | shell_quote }}",
       );
     } else if (preset === "local_copy") {
       setHooksAfterCreate(
-        "rsync -av --exclude='.git' --exclude='node_modules' {{ project_dir }}/ .",
+        "rsync -av --exclude='.git' --exclude='node_modules' {{ project_dir | shell_quote }}/ .",
       );
       setHooksBeforeRun("");
       setHooksAfterRun("");
@@ -571,182 +581,6 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 
   // Tab switching state
   const [activeTab, setActiveTab] = useState<"kanban" | "history">("kanban");
-
-  // SDD states
-  interface SddTask {
-    id: string;
-    text: string;
-    status: "todo" | "in_progress" | "completed";
-    dependencies: string[];
-  }
-
-  interface Scorecard {
-    passed: boolean;
-    score: number;
-    feedback: string;
-  }
-
-  interface SddState {
-    current_stage: "triage" | "requirements" | "design" | "tasks" | "execution" | "done";
-    is_sdd: boolean;
-    drafts: Record<string, string>;
-    reviews: Record<string, Scorecard>;
-    approvals: Record<string, boolean>;
-    tasks: SddTask[];
-  }
-
-  const [sddState, setSddState] = useState<SddState | null>(null);
-  const [activeSddTab, setActiveSddTab] = useState<
-    "triage" | "requirements" | "design" | "tasks" | "execution"
-  >("triage");
-  const [editingDraftText, setEditingDraftText] = useState<string>("");
-
-  const fetchSddState = async (issueId: string) => {
-    if (!orchState) return;
-
-    let wsPath: string | null = null;
-    const running = Object.values(orchState.running).find((r) => r.issue.id === issueId);
-    if (running && running.workspace_path) {
-      wsPath = running.workspace_path;
-    } else {
-      const cached = issueCache[issueId];
-      if (cached) {
-        const sanitizedKey =
-          `${cached.identifier.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${cached.title.toLowerCase().replace(/[^a-z0-9]/g, "-")}`.slice(
-            0,
-            50,
-          );
-        const workflow = await invoke<any>("get_current_workflow");
-        if (workflow && workflow.settings && workflow.settings.workspace) {
-          const root = workflow.settings.workspace.root;
-          wsPath = `${root}/${sanitizedKey}`;
-        }
-      }
-    }
-
-    if (!wsPath) return;
-
-    try {
-      const state: SddState | null = await invoke("get_sdd_state", { workspacePath: wsPath });
-      setSddState(state);
-    } catch (e) {
-      console.error("Failed to fetch SDD state:", e);
-    }
-  };
-
-  const handleTriggerSddStep = async (stepName: string) => {
-    if (!selectedIssueId || !orchState) return;
-
-    let wsPath: string | null = null;
-    const running = Object.values(orchState.running).find((r) => r.issue.id === selectedIssueId);
-    if (running && running.workspace_path) {
-      wsPath = running.workspace_path;
-    } else {
-      const cached = issueCache[selectedIssueId];
-      if (cached) {
-        const sanitizedKey =
-          `${cached.identifier.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${cached.title.toLowerCase().replace(/[^a-z0-9]/g, "-")}`.slice(
-            0,
-            50,
-          );
-        const workflow = await invoke<any>("get_current_workflow");
-        if (workflow && workflow.settings && workflow.settings.workspace) {
-          const root = workflow.settings.workspace.root;
-          wsPath = `${root}/${sanitizedKey}`;
-        }
-      }
-    }
-
-    if (!wsPath) {
-      alert("Could not determine workspace path for this issue.");
-      return;
-    }
-
-    const cached = issueCache[selectedIssueId];
-    const issueTitle = cached?.title || "Issue";
-    const issueDescription = cached?.description || "Description";
-
-    try {
-      const state: SddState = await invoke("trigger_sdd_step", {
-        workspacePath: wsPath,
-        stepName,
-        issueTitle,
-        issueDescription,
-      });
-      setSddState(state);
-      if (stepName === "triage") {
-        setActiveSddTab("triage");
-      } else if (stepName === "requirements") {
-        setActiveSddTab("requirements");
-        setEditingDraftText(state.drafts["requirements"] || "");
-      } else if (stepName === "design") {
-        setActiveSddTab("design");
-        setEditingDraftText(state.drafts["design"] || "");
-      } else if (stepName === "tasks") {
-        setActiveSddTab("tasks");
-        setEditingDraftText(state.drafts["tasks"] || "");
-      } else if (stepName === "execute") {
-        setActiveSddTab("execution");
-      }
-      fetchState();
-    } catch (e) {
-      alert(`Failed to trigger SDD step: ${e}`);
-    }
-  };
-
-  const handleSaveSddDraft = async (stage: string, content: string) => {
-    if (!selectedIssueId || !sddState || !orchState) return;
-
-    let wsPath: string | null = null;
-    const running = Object.values(orchState.running).find((r) => r.issue.id === selectedIssueId);
-    if (running && running.workspace_path) {
-      wsPath = running.workspace_path;
-    } else {
-      const cached = issueCache[selectedIssueId];
-      if (cached) {
-        const sanitizedKey =
-          `${cached.identifier.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${cached.title.toLowerCase().replace(/[^a-z0-9]/g, "-")}`.slice(
-            0,
-            50,
-          );
-        const workflow = await invoke<any>("get_current_workflow");
-        if (workflow && workflow.settings && workflow.settings.workspace) {
-          const root = workflow.settings.workspace.root;
-          wsPath = `${root}/${sanitizedKey}`;
-        }
-      }
-    }
-
-    if (!wsPath) return;
-
-    const newState = {
-      ...sddState,
-      drafts: {
-        ...sddState.drafts,
-        [stage]: content,
-      },
-    };
-
-    try {
-      await invoke("save_sdd_state", { workspacePath: wsPath, state: newState });
-      setSddState(newState);
-    } catch (e) {
-      alert(`Failed to save draft: ${e}`);
-    }
-  };
-
-  // Sync SDD state periodically when selectedIssueId changes
-  useEffect(() => {
-    if (selectedIssueId) {
-      fetchSddState(selectedIssueId);
-      const sddInterval = setInterval(() => {
-        fetchSddState(selectedIssueId);
-      }, 1500);
-      return () => clearInterval(sddInterval);
-    } else {
-      setSddState(null);
-    }
-  }, [selectedIssueId]);
 
   // History states
   const [histories, setHistories] = useState<any[]>([]);
@@ -796,10 +630,10 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
         if (s.tracker) {
           currentKind = s.tracker.kind || "github";
           currentSlug = s.tracker.project_slug || "";
-          if (currentKind === "memory") {
+          if (currentKind === "memory" || currentKind === "local") {
             isMemoryDemo = true;
           }
-          setTrackerKind(currentKind);
+          setTrackerKind(currentKind === "memory" ? "local" : currentKind);
           setTrackerEndpoint(s.tracker.endpoint || "");
           setTrackerApiKey(s.tracker.api_key || "");
           setTrackerProjectSlug(currentSlug);
@@ -830,28 +664,23 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
             setTeamProfile("small");
           }
         }
-        if (s.codex) {
-          currentCommand = s.codex.command || "";
+        const runtime = s.agents || s.codex;
+        if (runtime) {
+          currentCommand = runtime.command || "";
           setAgentCommand(currentCommand);
-          setAgentProtocol(s.codex.protocol || "jsonrpc");
-          setAgentThreadSandbox(s.codex.thread_sandbox || "workspace-write");
-          setAgentTurnTimeout(s.codex.turn_timeout_ms || 3600000);
+          setAgentProtocol(runtime.protocol || "jsonrpc");
+          setAgentThreadSandbox(runtime.thread_sandbox || "workspace-write");
+          setAgentTurnTimeout(runtime.turn_timeout_ms || 3600000);
 
-          if (s.codex.command === "codex app-server" && s.codex.protocol === "jsonrpc") {
-            setAgentSelection("codex");
-          } else if (s.codex.command === "kiro-cli acp" && s.codex.protocol === "jsonrpc") {
-            setAgentSelection("kiro");
-          } else if (s.codex.command === "agy --print -" && s.codex.protocol === "oneshot") {
-            setAgentSelection("antigravity");
-          } else {
-            setAgentSelection("custom");
-          }
+          const preset = AGENT_PRESET_ENTRIES.find(
+            ([, value]) => value.command === runtime.command && value.protocol === runtime.protocol,
+          );
+          setAgentSelection(preset?.[0] || "custom");
         }
         if (s.hooks) {
           setHooksAfterCreate(s.hooks.after_create || "");
           setHooksBeforeRun(s.hooks.before_run || "");
           setHooksAfterRun(s.hooks.after_run || "");
-          setHooksBeforeRemove(s.hooks.before_remove || "");
           setHooksTimeout(s.hooks.timeout_ms || 120000);
 
           const ac = s.hooks.after_create || "";
@@ -900,29 +729,25 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
     }
 
     // Auto-detect installed agents in PATH
-    let firstAvailableSelection: "codex" | "kiro" | "antigravity" | null = null;
-    const agentsList = [
-      { key: "codex", cmd: "codex app-server" },
-      { key: "kiro", cmd: "kiro-cli acp" },
-      { key: "antigravity", cmd: "agy --print -" },
-    ];
-    for (const agent of agentsList) {
+    let firstAvailableSelection: AgentPreset | null = null;
+    for (const [key, agent] of AGENT_PRESET_ENTRIES) {
       try {
-        await invoke("verify_agent_command", { command: agent.cmd });
-        firstAvailableSelection = agent.key as any;
+        await invoke("verify_agent_command", { command: agent.command });
+        firstAvailableSelection = key;
         break; // first available agent
       } catch {
         // not in path
       }
     }
 
-    // Override offline memory demo or empty configuration with auto-detected settings
+    // Override the offline demo or empty configuration with auto-detected settings.
     if (
       isMemoryDemo ||
       !loadedProjectDir ||
       !currentSlug ||
       currentSlug === "DEMO" ||
-      currentKind === "memory"
+      currentKind === "memory" ||
+      currentKind === "local"
     ) {
       if (detectedSlug) {
         setTrackerProjectSlug(detectedSlug);
@@ -934,19 +759,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
       }
 
       if (firstAvailableSelection) {
-        if (firstAvailableSelection === "codex") {
-          setAgentSelection("codex");
-          setAgentCommand("codex app-server");
-          setAgentProtocol("jsonrpc");
-        } else if (firstAvailableSelection === "kiro") {
-          setAgentSelection("kiro");
-          setAgentCommand("kiro-cli acp");
-          setAgentProtocol("jsonrpc");
-        } else if (firstAvailableSelection === "antigravity") {
-          setAgentSelection("antigravity");
-          setAgentCommand("agy --print -");
-          setAgentProtocol("oneshot");
-        }
+        handleAgentSelectionChange(firstAvailableSelection);
       }
 
       // Sensible default workspace root path
@@ -1032,7 +845,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
             max_concurrent_agents_by_state: {},
             team_profile: teamProfile,
           },
-          codex: {
+          agents: {
             command: agentCommand,
             protocol: agentProtocol,
             approval_policy: {
@@ -1052,12 +865,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
             after_create: hooksAfterCreate ? hooksAfterCreate : null,
             before_run: hooksBeforeRun ? hooksBeforeRun : null,
             after_run: hooksAfterRun ? hooksAfterRun : null,
-            before_remove: hooksBeforeRemove ? hooksBeforeRemove : null,
             timeout_ms: Number(hooksTimeout),
-          },
-          server: {
-            port: null,
-            host: "127.0.0.1",
           },
         },
         prompt_template: promptTemplate,
@@ -1082,14 +890,6 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 
   // Local cache of issue metadata (to retrieve completed ticket details)
   const [issueCache, setIssueCache] = useState<{ [id: string]: Issue }>({});
-
-  // Mini-TodoMVC Badge Demonstration State
-  const [miniTodos, setMiniTodos] = useState<MiniTodo[]>([
-    { id: 1, text: "Milk", completed: false },
-    { id: 2, text: "Apples", completed: false },
-  ]);
-  const [miniTodoInput, setMiniTodoInput] = useState<string>("");
-  const [miniTodoFilter, setMiniTodoFilter] = useState<"all" | "active" | "completed">("all");
 
   // 1. Fetch Orchestrator State
   const fetchState = async () => {
@@ -1141,7 +941,10 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
   const handleResolveBlock = async () => {
     if (!selectedIssueId) return;
     try {
-      await invoke("unblock_issue", { issueId: selectedIssueId });
+      await invoke("unblock_issue", {
+        issueId: selectedIssueId,
+        instruction: operatorInput.trim() || null,
+      });
       setSelectedIssueId(null);
       setOperatorInput("");
       fetchState();
@@ -1209,27 +1012,6 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
       consoleBottomRef.current.scrollIntoView({ behavior: "smooth" });
     }
   }, [liveLogs, selectedIssueId]);
-
-  // Mini-TodoMVC handlers
-  const handleAddMiniTodo = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!miniTodoInput.trim()) return;
-    setMiniTodos((prev) => [
-      ...prev,
-      { id: Date.now(), text: miniTodoInput.trim(), completed: false },
-    ]);
-    setMiniTodoInput("");
-  };
-
-  const handleToggleMiniTodo = (id: number) => {
-    setMiniTodos((prev) =>
-      prev.map((todo) => (todo.id === id ? { ...todo, completed: !todo.completed } : todo)),
-    );
-  };
-
-  const handleDeleteMiniTodo = (id: number) => {
-    setMiniTodos((prev) => prev.filter((todo) => todo.id !== id));
-  };
 
   const formatIdentifier = (id: string | null | undefined): string => {
     if (!id) return "";
@@ -1510,260 +1292,55 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 
   const selectedDetails = getSelectedTicketDetails();
 
-  // Generate automated checklist plan items based on current turn count or parsed description checkboxes
-  const renderPlanChecklist = (turnCount: number, type: string) => {
-    const isDone = type === "completed";
-    const issue = selectedDetails?.data;
-    const identifier = issue?.identifier || "";
-    const description = issue?.description || "";
-    const title = issue?.title || "";
+  const renderIssueChecklist = (description: string) => {
+    const phases: { title: string; steps: { text: string; completed: boolean }[] }[] = [];
+    let current = { title: "Tasks", steps: [] as { text: string; completed: boolean }[] };
+    const checkbox = /^\s*[-*+]\s+\[([ xX])\]\s+(.+)$/;
 
-    // Determine if this is the TodoMVC badges demo issue
-    const isDemoIssue =
-      identifier === "DEMO-101" ||
-      identifier === "demo-issue-1" ||
-      title.toLowerCase().includes("todomvc") ||
-      description.toLowerCase().includes("todomvc");
-
-    interface ChecklistStep {
-      text: string;
-      completed: boolean;
-      activeTurn?: number;
-    }
-
-    interface ChecklistPhase {
-      title: string;
-      steps: ChecklistStep[];
-    }
-
-    let checklistPhases: ChecklistPhase[] = [];
-
-    if (isDemoIssue) {
-      // Fallback to the hardcoded TodoMVC checklist
-      checklistPhases = [
-        {
-          title: "1. Inspect existing TodoMVC footer filter implementation",
-          steps: [
-            {
-              text: "Locate React component rendering filter tabs",
-              completed: isDone || turnCount > 1,
-              activeTurn: 1,
-            },
-            {
-              text: "Identify how active/completed counts are computed",
-              completed: isDone || turnCount > 2,
-              activeTurn: 2,
-            },
-            {
-              text: "Review shared CSS to understand layout constraints",
-              completed: isDone || turnCount > 3,
-              activeTurn: 3,
-            },
-          ],
-        },
-        {
-          title: "2. Extend filter markup to support badges without changing behavior",
-          steps: [
-            {
-              text: "Add badge rendering for Active",
-              completed: isDone || turnCount > 4,
-              activeTurn: 4,
-            },
-            {
-              text: "Add badge rendering for Completed",
-              completed: isDone || turnCount > 5,
-              activeTurn: 5,
-            },
-            {
-              text: "Ensure badges render even if count is 0",
-              completed: isDone || turnCount > 6,
-              activeTurn: 6,
-            },
-            {
-              text: "Keep All tab unchanged and preserve routing/selection",
-              completed: isDone || turnCount > 7,
-              activeTurn: 7,
-            },
-          ],
-        },
-        {
-          title: "3. Add styling for a compact vintage macOS-style badge",
-          steps: [
-            {
-              text: "Add local CSS overrides rather than changing upstream CSS",
-              completed: isDone || turnCount > 8,
-              activeTurn: 8,
-            },
-            {
-              text: "Style badge as a small gray rounded pill with highlight",
-              completed: isDone || turnCount > 9,
-              activeTurn: 9,
-            },
-            {
-              text: "Keep spacing tight and visually consistent",
-              completed: isDone || turnCount > 10,
-              activeTurn: 10,
-            },
-            {
-              text: "Avoid introducing layout regressions in filter row",
-              completed: isDone || turnCount > 11,
-              activeTurn: 11,
-            },
-          ],
-        },
-        {
-          title: "4. Rebuild generated artifacts",
-          steps: [
-            {
-              text: "Compile the TypeScript sources",
-              completed: isDone || turnCount > 12,
-              activeTurn: 12,
-            },
-            {
-              text: "Rebuild the browser bundle so generated files sync",
-              completed: isDone || turnCount > 13,
-              activeTurn: 13,
-            },
-          ],
-        },
-        {
-          title: "5. Validate the final behavior",
-          steps: [
-            {
-              text: "Confirm Active and Completed both show numeric badges",
-              completed: isDone || turnCount > 14,
-              activeTurn: 14,
-            },
-          ],
-        },
-      ];
-    } else {
-      // Parse checklist dynamically from the description
-      const lines = description.split(/\r?\n/);
-      let currentPhase: ChecklistPhase | null = null;
-
-      const checkboxRegex = /^\s*[-*+]\s+\[([ xX])\]\s+(.+)$/;
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-
-        const checkboxMatch = line.match(checkboxRegex);
-        if (checkboxMatch) {
-          const completed = checkboxMatch[1].toLowerCase() === "x";
-          const text = checkboxMatch[2].trim();
-
-          if (!currentPhase) {
-            currentPhase = { title: "Tasks", steps: [] };
-            checklistPhases.push(currentPhase);
-          }
-          currentPhase.steps.push({ text, completed });
-        } else {
-          // Heuristic to detect section titles/headers
-          const isHeader =
-            trimmed.startsWith("#") ||
-            (trimmed.startsWith("**") && trimmed.endsWith("**")) ||
-            trimmed.endsWith(":") ||
-            (trimmed.length < 60 && !trimmed.includes("[") && !trimmed.includes("]"));
-
-          if (isHeader) {
-            let phaseTitle = trimmed
-              .replace(/^#{1,6}\s+/, "")
-              .replace(/^\*\*|\*\*$/g, "")
-              .trim();
-
-            phaseTitle = phaseTitle.replace(/^[-*+]\s+/, "");
-            if (phaseTitle.endsWith(":")) {
-              phaseTitle = phaseTitle.slice(0, -1).trim();
-            }
-
-            if (phaseTitle.length > 0) {
-              currentPhase = { title: phaseTitle, steps: [] };
-              checklistPhases.push(currentPhase);
-            }
-          }
-        }
+    for (const line of description.split(/\r?\n/)) {
+      const match = line.match(checkbox);
+      if (match) {
+        current.steps.push({
+          text: match[2].trim(),
+          completed: match[1].toLowerCase() === "x",
+        });
+        continue;
       }
 
-      // Filter out empty phases
-      checklistPhases = checklistPhases.filter((p) => p.steps.length > 0);
+      const trimmed = line.trim();
+      const isHeading = /^#{1,6}\s+/.test(trimmed) || /^\*\*.+\*\*$/.test(trimmed);
+      if (isHeading) {
+        if (current.steps.length > 0) phases.push(current);
+        current = {
+          title: trimmed.replace(/^#{1,6}\s+/, "").replace(/^\*\*|\*\*$/g, ""),
+          steps: [],
+        };
+      }
     }
-
-    if (checklistPhases.length === 0) {
-      return (
-        <div style={{ padding: "0.5rem", fontSize: "0.75rem", color: "var(--color-text-muted)" }}>
-          No checklist plan defined in the issue description.
-        </div>
-      );
-    }
-
-    // For dynamic checklists, find the first incomplete item and mark it as active if running
-    let firstIncompleteFound = false;
+    if (current.steps.length > 0) phases.push(current);
+    if (phases.length === 0) return null;
 
     return (
       <div className="checklist-container">
-        {checklistPhases.map((phase, pIdx) => {
-          // Check if any step in this phase is incomplete
-          const isPhasePending = !isDone && phase.steps.every((s) => !s.completed);
-
-          return (
-            <div key={pIdx} style={{ marginBottom: "0.5rem" }}>
+        {phases.map((phase) => (
+          <div key={phase.title} style={{ marginBottom: "0.5rem" }}>
+            <div className="checklist-phase-title">{phase.title}</div>
+            {phase.steps.map((step) => (
               <div
-                className="checklist-phase-title"
-                style={{
-                  opacity: isPhasePending ? 0.4 : 1,
-                }}
+                key={step.text}
+                className={`checklist-item ${step.completed ? "item-checked" : "item-pending"} checklist-sub-item`}
               >
-                {phase.title}
+                <div className={`checklist-checkbox ${step.completed ? "checked" : ""}`}>
+                  {step.completed && "✓"}
+                </div>
+                <span className="checklist-text">{step.text}</span>
               </div>
-
-              {phase.steps.map((step, sIdx) => {
-                let isStepCompleted = step.completed;
-                let isStepInProgress = false;
-
-                if (isDemoIssue) {
-                  // For the hardcoded demo, use the original activeTurn logic
-                  isStepCompleted = isDone || turnCount > (step as any).activeTurn;
-                  isStepInProgress = !isDone && turnCount === (step as any).activeTurn;
-                } else {
-                  // For dynamic checklists: if not completed, and we are running and it's the first incomplete one, mark as active
-                  if (!isStepCompleted && !isDone && type === "running" && !firstIncompleteFound) {
-                    isStepInProgress = true;
-                    firstIncompleteFound = true;
-                  }
-                }
-
-                let stepClass = "item-pending";
-                if (isStepCompleted) stepClass = "item-checked";
-                else if (isStepInProgress) stepClass = "item-active";
-
-                return (
-                  <div key={sIdx} className={`checklist-item ${stepClass} checklist-sub-item`}>
-                    <div
-                      className={`checklist-checkbox ${isStepCompleted ? "checked" : isStepInProgress ? "in-progress" : ""}`}
-                    >
-                      {isStepCompleted && "✓"}
-                    </div>
-                    <span className="checklist-text">{step.text}</span>
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })}
+            ))}
+          </div>
+        ))}
       </div>
     );
   };
-
-  // Filter mini todo lists
-  const filteredMiniTodos = miniTodos.filter((todo) => {
-    if (miniTodoFilter === "active") return !todo.completed;
-    if (miniTodoFilter === "completed") return todo.completed;
-    return true;
-  });
-
-  const miniActiveCount = miniTodos.filter((t) => !t.completed).length;
-  const miniCompletedCount = miniTodos.filter((t) => t.completed).length;
 
   return (
     <div className="app-container">
@@ -1791,7 +1368,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
       </header>
 
       {/* Zero-Config Demo Mode Banner */}
-      {trackerKind === "memory" && (
+      {(trackerKind === "local" || trackerKind === "memory") && (
         <div className="demo-mode-banner">
           <div className="demo-banner-content">
             <span className="demo-badge-pulse">
@@ -1799,11 +1376,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
               Offline Demo
             </span>
             <div className="demo-banner-text">
-              <span className="demo-banner-title">Zero-Config Offline Simulation Mode Active</span>
+              <span className="demo-banner-title">Local demo mode active</span>
               <span className="demo-banner-desc">
-                Skrvm is currently running in-memory with local mock tickets and a simulated coding
-                agent. No API keys or repository files are needed. To connect your actual coding
-                workspaces, open the <a onClick={openSetupWizard}>Setup Wizard</a>.
+                Skrvm is running a local issue and bundled mock agent. No credentials are needed.
+                Open the <a onClick={openSetupWizard}>Setup Wizard</a> to use a local JSON issue
+                file or connect a remote tracker.
               </span>
             </div>
           </div>
@@ -1894,10 +1471,12 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   </div>
                 ) : (
                   todoColumnTickets.map((ticket) => (
-                    <div
+                    <button
+                      type="button"
                       key={ticket.id}
                       className={`kanban-card card-todo ${selectedIssueId === ticket.id ? "selected" : ""}`}
                       onClick={() => setSelectedIssueId(ticket.id)}
+                      aria-pressed={selectedIssueId === ticket.id}
                     >
                       <div className="card-header">
                         <div className="card-identity">
@@ -1936,7 +1515,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                           </>
                         )}
                       </div>
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
@@ -1964,10 +1543,12 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       Math.ceil((ticket.entry.turn_count / 20) * 100),
                     );
                     return (
-                      <div
+                      <button
+                        type="button"
                         key={ticket.id}
                         className={`kanban-card card-in-progress ${selectedIssueId === ticket.id ? "selected" : ""}`}
                         onClick={() => setSelectedIssueId(ticket.id)}
+                        aria-pressed={selectedIssueId === ticket.id}
                       >
                         <div className="card-header">
                           <div className="card-identity">
@@ -1993,7 +1574,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                             ></div>
                           </div>
                         </div>
-                      </div>
+                      </button>
                     );
                   })
                 )}
@@ -2015,10 +1596,12 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   </div>
                 ) : (
                   blockedColumnTickets.map((ticket) => (
-                    <div
+                    <button
+                      type="button"
                       key={ticket.id}
                       className={`kanban-card card-blocked ${selectedIssueId === ticket.id ? "selected" : ""}`}
                       onClick={() => setSelectedIssueId(ticket.id)}
+                      aria-pressed={selectedIssueId === ticket.id}
                     >
                       <div className="card-header">
                         <div className="card-identity">
@@ -2038,7 +1621,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                         </div>
                         <span className="macos-badge">Handoff</span>
                       </div>
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
@@ -2059,10 +1642,12 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   </div>
                 ) : (
                   doneColumnTickets.map((ticket) => (
-                    <div
+                    <button
+                      type="button"
                       key={ticket.id}
                       className={`kanban-card card-done ${selectedIssueId === ticket.id ? "selected" : ""}`}
                       onClick={() => setSelectedIssueId(ticket.id)}
+                      aria-pressed={selectedIssueId === ticket.id}
                     >
                       <div className="card-header">
                         <div className="card-identity">
@@ -2091,7 +1676,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                           Merged
                         </span>
                       </div>
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
@@ -2138,7 +1723,8 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                     h.title.toLowerCase().includes(historySearchQuery.toLowerCase()),
                 )
                 .map((entry) => (
-                  <div
+                  <button
+                    type="button"
                     key={entry.session_id}
                     className="history-card"
                     onClick={() => openHistoryTranscript(entry)}
@@ -2155,9 +1741,9 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       </div>
                     </div>
                     <div className="history-card-right">
-                      <button className="btn-premium">View Log</button>
+                      <span className="btn-premium">View Log</span>
                     </div>
-                  </div>
+                  </button>
                 ))
             )}
           </div>
@@ -2217,419 +1803,10 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                 )}
               </div>
 
-              {/* SDD Workflow Wizard */}
-              <div style={{ marginTop: "1rem", marginBottom: "1rem" }}>
-                <div
-                  className="detail-section-title"
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    borderBottom: "1px solid rgba(255, 255, 255, 0.08)",
-                    paddingBottom: "4px",
-                    marginBottom: "8px",
-                  }}
-                >
-                  <span>Spec-Driven Development (SDD)</span>
-                  {!sddState && (
-                    <button
-                      className="btn-premium"
-                      style={{ fontSize: "0.7rem", padding: "0.2rem 0.5rem" }}
-                      onClick={() => handleTriggerSddStep("triage")}
-                    >
-                      Enable SDD Workflow
-                    </button>
-                  )}
-                </div>
-
-                {sddState ? (
-                  <div className="sdd-wizard">
-                    <div
-                      className="sdd-wizard-tabs"
-                      style={{
-                        display: "flex",
-                        gap: "4px",
-                        marginBottom: "8px",
-                        overflowX: "auto",
-                        paddingBottom: "4px",
-                      }}
-                    >
-                      <button
-                        className={`btn-tab ${activeSddTab === "triage" ? "active" : ""}`}
-                        style={{ fontSize: "0.7rem", padding: "4px 8px" }}
-                        onClick={() => setActiveSddTab("triage")}
-                      >
-                        1. Triage
-                      </button>
-                      <button
-                        className={`btn-tab ${activeSddTab === "requirements" ? "active" : ""}`}
-                        style={{ fontSize: "0.7rem", padding: "4px 8px" }}
-                        onClick={() => {
-                          setActiveSddTab("requirements");
-                          setEditingDraftText(sddState.drafts["requirements"] || "");
-                        }}
-                      >
-                        2. Requirements
-                      </button>
-                      <button
-                        className={`btn-tab ${activeSddTab === "design" ? "active" : ""}`}
-                        style={{ fontSize: "0.7rem", padding: "4px 8px" }}
-                        onClick={() => {
-                          setActiveSddTab("design");
-                          setEditingDraftText(sddState.drafts["design"] || "");
-                        }}
-                      >
-                        3. Design
-                      </button>
-                      <button
-                        className={`btn-tab ${activeSddTab === "tasks" ? "active" : ""}`}
-                        style={{ fontSize: "0.7rem", padding: "4px 8px" }}
-                        onClick={() => {
-                          setActiveSddTab("tasks");
-                          setEditingDraftText(sddState.drafts["tasks"] || "");
-                        }}
-                      >
-                        4. Tasks
-                      </button>
-                      <button
-                        className={`btn-tab ${activeSddTab === "execution" ? "active" : ""}`}
-                        style={{ fontSize: "0.7rem", padding: "4px 8px" }}
-                        onClick={() => setActiveSddTab("execution")}
-                      >
-                        5. Execution
-                      </button>
-                    </div>
-
-                    <div
-                      className="sdd-wizard-content"
-                      style={{
-                        background: "rgba(255, 255, 255, 0.02)",
-                        padding: "10px",
-                        borderRadius: "6px",
-                        border: "1px solid rgba(255, 255, 255, 0.05)",
-                      }}
-                    >
-                      {activeSddTab === "triage" && (
-                        <div>
-                          <div style={{ fontSize: "0.8rem", marginBottom: "8px" }}>
-                            <strong>Triage Recommendation:</strong>{" "}
-                            {sddState.is_sdd ? (
-                              <span
-                                style={{
-                                  color: "var(--color-primary)",
-                                  textShadow: "0 0 8px rgba(0, 240, 255, 0.3)",
-                                }}
-                              >
-                                Complex issue, SDD Recommended
-                              </span>
-                            ) : (
-                              <span style={{ color: "var(--color-zinc-400)" }}>
-                                Simple issue, Standard Flow Recommended
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ display: "flex", gap: "8px" }}>
-                            <button
-                              className="btn-premium"
-                              onClick={async () => {
-                                const newState = { ...sddState, is_sdd: !sddState.is_sdd };
-                                let wsPath: string | null = null;
-                                const running = orchState
-                                  ? Object.values(orchState.running).find(
-                                      (r) => r.issue.id === selectedIssueId,
-                                    )
-                                  : undefined;
-                                if (running && running.workspace_path) {
-                                  wsPath = running.workspace_path;
-                                } else {
-                                  const cached = issueCache[selectedIssueId || ""];
-                                  if (cached) {
-                                    const sanitizedKey =
-                                      `${cached.identifier.toLowerCase().replace(/[^a-z0-9]/g, "-")}-${cached.title.toLowerCase().replace(/[^a-z0-9]/g, "-")}`.slice(
-                                        0,
-                                        50,
-                                      );
-                                    const workflow = await invoke<any>("get_current_workflow");
-                                    if (
-                                      workflow &&
-                                      workflow.settings &&
-                                      workflow.settings.workspace
-                                    ) {
-                                      const root = workflow.settings.workspace.root;
-                                      wsPath = `${root}/${sanitizedKey}`;
-                                    }
-                                  }
-                                }
-                                if (wsPath) {
-                                  await invoke("save_sdd_state", {
-                                    workspacePath: wsPath,
-                                    state: newState,
-                                  });
-                                  setSddState(newState);
-                                }
-                              }}
-                            >
-                              Toggle SDD: {sddState.is_sdd ? "Disable" : "Enable"}
-                            </button>
-                            <button
-                              className="btn-premium"
-                              style={{
-                                background: "var(--color-primary)",
-                                borderColor: "var(--color-primary)",
-                                color: "var(--bg-primary)",
-                                fontWeight: 600,
-                              }}
-                              onClick={() => handleTriggerSddStep("requirements")}
-                            >
-                              Proceed to Requirements
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {(activeSddTab === "requirements" ||
-                        activeSddTab === "design" ||
-                        activeSddTab === "tasks") && (
-                        <div>
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              marginBottom: "8px",
-                              alignItems: "center",
-                            }}
-                          >
-                            <span style={{ fontSize: "0.8rem", fontWeight: 600 }}>
-                              Draft {activeSddTab}.md
-                            </span>
-                            <button
-                              className="btn-premium"
-                              style={{ fontSize: "0.65rem", padding: "2px 6px" }}
-                              onClick={() => handleSaveSddDraft(activeSddTab, editingDraftText)}
-                            >
-                              Save Draft
-                            </button>
-                          </div>
-                          <textarea
-                            style={{
-                              width: "100%",
-                              background: "rgba(0, 0, 0, 0.2)",
-                              color: "#c9c9c9",
-                              border: "1px solid rgba(255, 255, 255, 0.1)",
-                              borderRadius: "4px",
-                              fontFamily: "monospace",
-                              fontSize: "0.75rem",
-                              padding: "8px",
-                              minHeight: "120px",
-                              resize: "vertical",
-                            }}
-                            value={editingDraftText}
-                            onChange={(e) => setEditingDraftText(e.target.value)}
-                          />
-
-                          {sddState.reviews[activeSddTab] && (
-                            <div
-                              className="scorecard-box"
-                              style={{
-                                marginTop: "10px",
-                                padding: "8px",
-                                background: "rgba(255, 255, 255, 0.03)",
-                                borderRadius: "4px",
-                                borderLeft: "3px solid var(--color-primary)",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  marginBottom: "4px",
-                                }}
-                              >
-                                <span style={{ fontSize: "0.75rem", fontWeight: 600 }}>
-                                  Subagent Scorecard
-                                </span>
-                                <span
-                                  className="macos-badge"
-                                  style={{
-                                    background: sddState.reviews[activeSddTab].passed
-                                      ? "rgba(16, 185, 129, 0.15)"
-                                      : "rgba(239, 68, 68, 0.15)",
-                                    color: sddState.reviews[activeSddTab].passed
-                                      ? "var(--color-emerald)"
-                                      : "var(--color-red)",
-                                  }}
-                                >
-                                  Score: {sddState.reviews[activeSddTab].score}/100 (
-                                  {sddState.reviews[activeSddTab].passed ? "Passed" : "Failed"})
-                                </span>
-                              </div>
-                              <div
-                                style={{
-                                  fontSize: "0.7rem",
-                                  color: "var(--color-text-muted)",
-                                  fontStyle: "italic",
-                                }}
-                              >
-                                {sddState.reviews[activeSddTab].feedback}
-                              </div>
-                            </div>
-                          )}
-
-                          <div style={{ marginTop: "10px", display: "flex", gap: "8px" }}>
-                            <button
-                              className="btn-premium"
-                              style={{
-                                background: "var(--color-primary)",
-                                borderColor: "var(--color-primary)",
-                                color: "var(--bg-primary)",
-                                fontWeight: 600,
-                              }}
-                              onClick={() => {
-                                const nextTab =
-                                  activeSddTab === "requirements"
-                                    ? "design"
-                                    : activeSddTab === "design"
-                                      ? "tasks"
-                                      : "execute";
-                                handleTriggerSddStep(nextTab);
-                              }}
-                            >
-                              Approve & Proceed
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {activeSddTab === "execution" && (
-                        <div>
-                          <div style={{ fontSize: "0.8rem", fontWeight: 600, marginBottom: "8px" }}>
-                            Task Execution DAG Checklist
-                          </div>
-                          <div
-                            className="task-dag-container"
-                            style={{ display: "flex", flexDirection: "column", gap: "8px" }}
-                          >
-                            {sddState.tasks.map((task) => {
-                              const statusColor =
-                                task.status === "completed"
-                                  ? "var(--color-emerald)"
-                                  : task.status === "in_progress"
-                                    ? "var(--color-primary)"
-                                    : "var(--color-zinc-400)";
-                              return (
-                                <div
-                                  key={task.id}
-                                  className="task-node"
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyItems: "center",
-                                    justifyContent: "space-between",
-                                    padding: "6px 10px",
-                                    background: "rgba(0, 0, 0, 0.15)",
-                                    border: "1px solid rgba(255, 255, 255, 0.05)",
-                                    borderRadius: "4px",
-                                  }}
-                                >
-                                  <div
-                                    style={{ display: "flex", alignItems: "center", gap: "8px" }}
-                                  >
-                                    <div
-                                      className={`status-dot ${task.status}`}
-                                      style={{
-                                        width: "8px",
-                                        height: "8px",
-                                        borderRadius: "50%",
-                                        background: statusColor,
-                                      }}
-                                    ></div>
-                                    <span
-                                      style={{
-                                        fontSize: "0.75rem",
-                                        color:
-                                          task.status === "completed"
-                                            ? "var(--color-text-muted)"
-                                            : "var(--color-text-main)",
-                                        textDecoration:
-                                          task.status === "completed" ? "line-through" : "none",
-                                      }}
-                                    >
-                                      {task.text}
-                                    </span>
-                                  </div>
-                                  <span
-                                    style={{
-                                      fontSize: "0.65rem",
-                                      textTransform: "uppercase",
-                                      color: statusColor,
-                                      fontWeight: task.status === "in_progress" ? 600 : 400,
-                                    }}
-                                  >
-                                    {task.status}
-                                  </span>
-                                </div>
-                              );
-                            })}
-                          </div>
-                          {sddState.current_stage !== "execution" &&
-                            sddState.current_stage !== "done" && (
-                              <button
-                                className="btn-premium"
-                                style={{
-                                  width: "100%",
-                                  marginTop: "12px",
-                                  background: "var(--color-primary)",
-                                  borderColor: "var(--color-primary)",
-                                  color: "var(--bg-primary)",
-                                  fontWeight: 600,
-                                }}
-                                onClick={() => handleTriggerSddStep("execute")}
-                              >
-                                Launch SDD Execution DAG
-                              </button>
-                            )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div
-                    style={{
-                      fontSize: "0.75rem",
-                      color: "var(--color-text-muted)",
-                      fontStyle: "italic",
-                      padding: "0.5rem",
-                      background: "rgba(255, 255, 255, 0.01)",
-                      border: "1px dashed rgba(255, 255, 255, 0.05)",
-                      borderRadius: "4px",
-                    }}
-                  >
-                    SDD is not enabled for this issue. Use the button above to enable the structured
-                    Spec-Driven Development workflow.
-                  </div>
-                )}
-              </div>
-
               {/* Worker Session Metadata Grid */}
               <div>
                 <div className="detail-section-title">Session Parameters</div>
                 <div className="meta-grid">
-                  <div className="meta-item">
-                    <span className="meta-label">Worker Assignment</span>
-                    <span className="meta-value" style={{ color: "var(--color-primary)" }}>
-                      frantic (AI Worker)
-                    </span>
-                  </div>
-
-                  <div className="meta-item">
-                    <span className="meta-label">Worker Host IP</span>
-                    <span className="meta-value">
-                      {selectedDetails.type === "running"
-                        ? (selectedDetails.entry as RunningEntry).worker_host || "127.0.0.1"
-                        : "127.0.0.1"}
-                    </span>
-                  </div>
-
                   <div className="meta-item">
                     <span className="meta-label">Active PID</span>
                     <span className="meta-value">
@@ -2668,154 +1845,20 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   <div className="meta-item">
                     <span className="meta-label">Branch Resource</span>
                     <span className="meta-value" style={{ color: "var(--color-zinc-400)" }}>
-                      {selectedDetails.data?.branch_name || "main"}
+                      {selectedDetails.data?.branch_name || "Not reported"}
                     </span>
                   </div>
                 </div>
               </div>
 
-              {/* Execution plan generated by Agent */}
+              {/* Checklist copied from the issue description */}
               {(() => {
-                const issue = selectedDetails.data;
-                const identifier = issue?.identifier || "";
-                const description = issue?.description || "";
-                const title = issue?.title || "";
-
-                const isDemoIssue =
-                  identifier === "DEMO-101" ||
-                  identifier === "demo-issue-1" ||
-                  title.toLowerCase().includes("todomvc") ||
-                  description.toLowerCase().includes("todomvc");
-
-                let hasChecklist = isDemoIssue;
-                if (!isDemoIssue && description) {
-                  const lines = description.split(/\r?\n/);
-                  const checkboxRegex = /^\s*[-*+]\s+\[([ xX])\]\s+(.+)$/;
-                  hasChecklist = lines.some((line) => checkboxRegex.test(line));
-                }
-
-                if (!hasChecklist) return null;
-
-                const headingTitle = isDemoIssue ? "Automated Checklist Plan" : "Issue Checklist";
-
+                const checklist = renderIssueChecklist(selectedDetails.data?.description || "");
+                if (!checklist) return null;
                 return (
                   <div>
-                    <div className="detail-section-title">{headingTitle}</div>
-                    {renderPlanChecklist(
-                      selectedDetails.type === "running"
-                        ? (selectedDetails.entry as RunningEntry).turn_count
-                        : selectedDetails.type === "completed"
-                          ? 20
-                          : 0,
-                      selectedDetails.type,
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* Vintage macOS Badge Interactive Widget Demo */}
-              {(() => {
-                const issue = selectedDetails.data;
-                const identifier = issue?.identifier || "";
-                const description = issue?.description || "";
-                const title = issue?.title || "";
-                const isDemoIssue =
-                  identifier === "DEMO-101" ||
-                  identifier === "demo-issue-1" ||
-                  title.toLowerCase().includes("todomvc") ||
-                  description.toLowerCase().includes("todomvc");
-
-                if (!isDemoIssue) return null;
-
-                return (
-                  <div>
-                    <div className="detail-section-title">Vintage macOS Badge Sandbox</div>
-                    <div
-                      style={{
-                        marginBottom: "0.4rem",
-                        fontSize: "0.72rem",
-                        color: "var(--color-text-muted)",
-                      }}
-                    >
-                      Interact with the mini TodoMVC app to test active and completed numeric bucket
-                      badges.
-                    </div>
-                    <div className="mini-todomvc">
-                      <div className="mini-todo-header">React • TodoMVC (Sandbox)</div>
-
-                      <form onSubmit={handleAddMiniTodo} className="mini-todo-input-form">
-                        <input
-                          type="text"
-                          className="mini-todo-input"
-                          placeholder="What needs to be done?"
-                          value={miniTodoInput}
-                          onChange={(e) => setMiniTodoInput(e.target.value)}
-                        />
-                      </form>
-
-                      <div className="mini-todo-list">
-                        {filteredMiniTodos.length === 0 ? (
-                          <div
-                            style={{
-                              textAlign: "center",
-                              padding: "1rem",
-                              color: "#9c9c9c",
-                              fontSize: "0.72rem",
-                            }}
-                          >
-                            No items in bucket
-                          </div>
-                        ) : (
-                          filteredMiniTodos.map((todo) => (
-                            <div key={todo.id} className="mini-todo-item">
-                              <div className="mini-todo-item-left">
-                                <div
-                                  className={`mini-todo-toggle ${todo.completed ? "completed" : ""}`}
-                                  onClick={() => handleToggleMiniTodo(todo.id)}
-                                />
-                                <span
-                                  className={`mini-todo-text ${todo.completed ? "completed" : ""}`}
-                                >
-                                  {todo.text}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                className="mini-todo-delete"
-                                onClick={() => handleDeleteMiniTodo(todo.id)}
-                              >
-                                ✖
-                              </button>
-                            </div>
-                          ))
-                        )}
-                      </div>
-
-                      <div className="mini-todo-footer">
-                        <span>{miniActiveCount} items left</span>
-
-                        <div className="mini-todo-tabs">
-                          <div
-                            className={`mini-todo-tab ${miniTodoFilter === "all" ? "selected" : ""}`}
-                            onClick={() => setMiniTodoFilter("all")}
-                          >
-                            All
-                          </div>
-                          <div
-                            className={`mini-todo-tab ${miniTodoFilter === "active" ? "selected" : ""}`}
-                            onClick={() => setMiniTodoFilter("active")}
-                          >
-                            Active <span className="macos-badge">{miniActiveCount}</span>
-                          </div>
-                          <div
-                            className={`mini-todo-tab ${miniTodoFilter === "completed" ? "selected" : ""}`}
-                            onClick={() => setMiniTodoFilter("completed")}
-                          >
-                            Completed <span className="macos-badge">{miniCompletedCount}</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
+                    <div className="detail-section-title">Issue Checklist</div>
+                    {checklist}
                   </div>
                 );
               })()}
@@ -2837,7 +1880,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   <textarea
                     className="handoff-input"
                     rows={3}
-                    placeholder="Provide manual instructions to resolve this blocker..."
+                    placeholder="Optional guidance for the next agent run..."
                     value={operatorInput}
                     onChange={(e) => setOperatorInput(e.target.value)}
                   />
@@ -2853,7 +1896,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                     }}
                     onClick={handleResolveBlock}
                   >
-                    Resolve and Resume
+                    Retry with Guidance
                   </button>
                 </div>
               )}
@@ -2897,16 +1940,24 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
             className="setup-modal-content"
             style={{ maxWidth: "800px" }}
             onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="history-transcript-title"
           >
             <div className="setup-modal-header">
-              <span
+              <h2
+                id="history-transcript-title"
                 className="setup-modal-title"
                 style={{ display: "flex", gap: "8px", alignItems: "center" }}
               >
                 <span className="issue-tag">{formatIdentifier(selectedHistory.identifier)}</span>
                 <span>{selectedHistory.title} — Transcript Log</span>
-              </span>
-              <button className="setup-modal-close" onClick={() => setSelectedHistory(null)}>
+              </h2>
+              <button
+                className="setup-modal-close"
+                onClick={() => setSelectedHistory(null)}
+                aria-label="Close transcript"
+              >
                 &times;
               </button>
             </div>
@@ -2986,11 +2037,14 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
           <div
             className="setup-modal-content wizard-modal-content"
             onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="setup-wizard-title"
           >
             <div className="setup-modal-header">
-              <span className="setup-modal-title">
+              <h2 id="setup-wizard-title" className="setup-modal-title">
                 Skrvm Setup {"\u0026"} Initialization Wizard
-              </span>
+              </h2>
               <button
                 className="setup-modal-close"
                 onClick={() => setIsSetupOpen(false)}
@@ -3019,10 +2073,12 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                 const isActive = wizardStep === n;
                 const isDone = wizardStep > n;
                 return (
-                  <div
+                  <button
+                    type="button"
                     key={label}
                     className={`setup-step-indicator ${isActive ? "active" : isDone ? "done" : ""}`}
                     onClick={() => setWizardStep(n)}
+                    aria-current={isActive ? "step" : undefined}
                   >
                     <span
                       style={{
@@ -3071,7 +2127,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       )}
                       <span>{label}</span>
                     </span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -3090,9 +2146,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   </div>
 
                   <div className="profile-cards-grid">
-                    <div
+                    <button
+                      type="button"
                       className={`agent-setup-card ${teamProfile === "solo" ? "selected" : ""}`}
                       onClick={() => applyTeamProfile("solo")}
+                      aria-pressed={teamProfile === "solo"}
                     >
                       <span className="agent-card-title">Solo</span>
                       <span className="agent-card-desc">
@@ -3102,10 +2160,12 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                         <span className="profile-pill">1 worker</span>
                         <span className="profile-pill">no label gate</span>
                       </div>
-                    </div>
-                    <div
+                    </button>
+                    <button
+                      type="button"
                       className={`agent-setup-card ${teamProfile === "small" ? "selected" : ""}`}
                       onClick={() => applyTeamProfile("small")}
+                      aria-pressed={teamProfile === "small"}
                     >
                       <span className="agent-card-title">Small Team</span>
                       <span className="agent-card-desc">
@@ -3115,10 +2175,12 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                         <span className="profile-pill">3 workers</span>
                         <span className="profile-pill">assignee scope</span>
                       </div>
-                    </div>
-                    <div
+                    </button>
+                    <button
+                      type="button"
                       className={`agent-setup-card ${teamProfile === "large" ? "selected" : ""}`}
                       onClick={() => applyTeamProfile("large")}
+                      aria-pressed={teamProfile === "large"}
                     >
                       <span className="agent-card-title">Large Org</span>
                       <span className="agent-card-desc">
@@ -3129,7 +2191,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                         <span className="profile-pill">8 workers</span>
                         <span className="profile-pill">label gate</span>
                       </div>
-                    </div>
+                    </button>
                   </div>
 
                   <div className="setup-tip">
@@ -3145,6 +2207,7 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                     step2Verified &&
                     step3Verified &&
                     step4Verified &&
+                    trackerKind !== "local" &&
                     trackerKind !== "memory" && (
                       <div className="fast-track-card" style={{ marginTop: "1rem" }}>
                         <div className="fast-track-header">
@@ -3282,8 +2345,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   )}
 
                   <div className="setup-form-group">
-                    <label className="setup-label">Tracker Provider</label>
+                    <label className="setup-label" htmlFor="tracker-kind">
+                      Tracker Provider
+                    </label>
                     <select
+                      id="tracker-kind"
                       className="setup-select"
                       value={trackerKind}
                       onChange={(e) => handleTrackerKindChange(e.target.value)}
@@ -3292,15 +2358,64 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       <option value="gitlab">GitLab Issues</option>
                       <option value="jira">Jira Software</option>
                       <option value="linear">Linear</option>
-                      <option value="memory">In-Memory (Local Only)</option>
+                      <option value="local">Local JSON / Offline Demo</option>
                     </select>
                   </div>
 
-                  {trackerKind !== "memory" && (
+                  {(trackerKind === "local" || trackerKind === "memory") && (
                     <>
                       <div className="setup-form-group">
-                        <label className="setup-label">Tracker Endpoint URL</label>
+                        <label className="setup-label" htmlFor="tracker-local-file">
+                          Local issue file (optional)
+                        </label>
                         <input
+                          id="tracker-local-file"
+                          type="text"
+                          className="setup-input"
+                          value={trackerEndpoint}
+                          onChange={(e) => setTrackerEndpoint(e.target.value)}
+                          placeholder="issues.json (leave empty for the offline demo)"
+                        />
+                      </div>
+                      <div className="advanced-settings-row">
+                        <div className="setup-form-group">
+                          <label className="setup-label" htmlFor="tracker-active-states">
+                            Active States
+                          </label>
+                          <input
+                            id="tracker-active-states"
+                            type="text"
+                            className="setup-input"
+                            value={trackerActiveStates}
+                            onChange={(e) => setTrackerActiveStates(e.target.value)}
+                            placeholder="Todo, In Progress"
+                          />
+                        </div>
+                        <div className="setup-form-group">
+                          <label className="setup-label" htmlFor="tracker-terminal-states">
+                            Terminal States
+                          </label>
+                          <input
+                            id="tracker-terminal-states"
+                            type="text"
+                            className="setup-input"
+                            value={trackerTerminalStates}
+                            onChange={(e) => setTrackerTerminalStates(e.target.value)}
+                            placeholder="Done"
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {trackerKind !== "local" && trackerKind !== "memory" && (
+                    <>
+                      <div className="setup-form-group">
+                        <label className="setup-label" htmlFor="tracker-endpoint">
+                          Tracker Endpoint URL
+                        </label>
+                        <input
+                          id="tracker-endpoint"
                           type="text"
                           className="setup-input"
                           value={trackerEndpoint}
@@ -3310,10 +2425,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       </div>
 
                       <div className="setup-form-group">
-                        <label className="setup-label">
+                        <label className="setup-label" htmlFor="tracker-api-key">
                           API Key / Token (or Environment Var Reference)
                         </label>
                         <input
+                          id="tracker-api-key"
                           type="text"
                           className="setup-input"
                           value={trackerApiKey}
@@ -3329,8 +2445,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       </div>
 
                       <div className="setup-form-group">
-                        <label className="setup-label">Project Identifier / Slug</label>
+                        <label className="setup-label" htmlFor="tracker-project-slug">
+                          Project Identifier / Slug
+                        </label>
                         <input
+                          id="tracker-project-slug"
                           type="text"
                           className="setup-input"
                           value={trackerProjectSlug}
@@ -3341,8 +2460,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 
                       <div className="advanced-settings-row">
                         <div className="setup-form-group">
-                          <label className="setup-label">Assignee Scope (optional)</label>
+                          <label className="setup-label" htmlFor="tracker-assignee">
+                            Assignee Scope (optional)
+                          </label>
                           <input
+                            id="tracker-assignee"
                             type="text"
                             className="setup-input"
                             value={trackerAssignee}
@@ -3351,8 +2473,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                           />
                         </div>
                         <div className="setup-form-group">
-                          <label className="setup-label">Required Labels (opt-in gate)</label>
+                          <label className="setup-label" htmlFor="tracker-required-labels">
+                            Required Labels (opt-in gate)
+                          </label>
                           <input
+                            id="tracker-required-labels"
                             type="text"
                             className="setup-input"
                             value={trackerRequiredLabels}
@@ -3371,8 +2496,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 
                       <div className="advanced-settings-row">
                         <div className="setup-form-group">
-                          <label className="setup-label">Active States (Comma Sep)</label>
+                          <label className="setup-label" htmlFor="tracker-active-states">
+                            Active States (Comma Sep)
+                          </label>
                           <input
+                            id="tracker-active-states"
                             type="text"
                             className="setup-input"
                             value={trackerActiveStates}
@@ -3381,8 +2509,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                           />
                         </div>
                         <div className="setup-form-group">
-                          <label className="setup-label">Terminal States (Comma Sep)</label>
+                          <label className="setup-label" htmlFor="tracker-terminal-states">
+                            Terminal States (Comma Sep)
+                          </label>
                           <input
+                            id="tracker-terminal-states"
                             type="text"
                             className="setup-input"
                             value={trackerTerminalStates}
@@ -3429,33 +2560,27 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   </div>
 
                   <div className="agent-cards-grid">
-                    <div
-                      className={`agent-setup-card ${agentSelection === "codex" ? "selected" : ""}`}
-                      onClick={() => handleAgentSelectionChange("codex")}
-                    >
-                      <span className="agent-card-title">Codex</span>
-                      <span className="agent-card-desc">Conversational JSON-RPC client</span>
-                    </div>
-                    <div
-                      className={`agent-setup-card ${agentSelection === "kiro" ? "selected" : ""}`}
-                      onClick={() => handleAgentSelectionChange("kiro")}
-                    >
-                      <span className="agent-card-title">Kiro CLI</span>
-                      <span className="agent-card-desc">Interactive ACP server</span>
-                    </div>
-                    <div
-                      className={`agent-setup-card ${agentSelection === "antigravity" ? "selected" : ""}`}
-                      onClick={() => handleAgentSelectionChange("antigravity")}
-                    >
-                      <span className="agent-card-title">Antigravity</span>
-                      <span className="agent-card-desc">Fast, single-shot execution</span>
-                    </div>
+                    {AGENT_PRESET_ENTRIES.map(([key, preset]) => (
+                      <button
+                        type="button"
+                        key={key}
+                        className={`agent-setup-card ${agentSelection === key ? "selected" : ""}`}
+                        onClick={() => handleAgentSelectionChange(key)}
+                        aria-pressed={agentSelection === key}
+                      >
+                        <span className="agent-card-title">{preset.name}</span>
+                        <span className="agent-card-desc">{preset.description}</span>
+                      </button>
+                    ))}
                   </div>
 
                   <div className="advanced-settings-row">
                     <div className="setup-form-group">
-                      <label className="setup-label">Custom Command Override</label>
+                      <label className="setup-label" htmlFor="agent-command">
+                        Custom Command Override
+                      </label>
                       <input
+                        id="agent-command"
                         type="text"
                         className="setup-input"
                         value={agentCommand}
@@ -3467,8 +2592,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       />
                     </div>
                     <div className="setup-form-group">
-                      <label className="setup-label">Protocol</label>
+                      <label className="setup-label" htmlFor="agent-protocol">
+                        Protocol
+                      </label>
                       <select
+                        id="agent-protocol"
                         className="setup-select"
                         value={agentProtocol}
                         onChange={(e) => {
@@ -3476,8 +2604,9 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                           setAgentSelection("custom");
                         }}
                       >
-                        <option value="jsonrpc">JSON-RPC (Multi-turn)</option>
-                        <option value="oneshot">One-Shot (Single execution)</option>
+                        <option value="jsonrpc">Codex app-server</option>
+                        <option value="oneshot-arg">Prompt as command argument</option>
+                        <option value="oneshot">Prompt over stdin</option>
                       </select>
                     </div>
                   </div>
@@ -3518,42 +2647,50 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
 
                   <div className="section-subtitle">1 · Workspace Lifecycle</div>
                   <div className="preset-cards-grid">
-                    <div
+                    <button
+                      type="button"
                       className={`agent-setup-card ${presetSelection === "local_git" ? "selected" : ""}`}
                       onClick={() => applyPreset("local_git")}
+                      aria-pressed={presetSelection === "local_git"}
                     >
                       <span className="agent-card-title">Local Branch-Aware Clone</span>
                       <span className="agent-card-desc">
                         Clones from a local project path and works off the current branch.
                       </span>
-                    </div>
-                    <div
+                    </button>
+                    <button
+                      type="button"
                       className={`agent-setup-card ${presetSelection === "github_remote" ? "selected" : ""}`}
                       onClick={() => applyPreset("github_remote")}
+                      aria-pressed={presetSelection === "github_remote"}
                     >
                       <span className="agent-card-title">Remote GitHub Clone</span>
                       <span className="agent-card-desc">
-                        Clones from GitHub and opens a pull request on completion.
+                        Clones from GitHub and pushes the issue branch after each run.
                       </span>
-                    </div>
-                    <div
+                    </button>
+                    <button
+                      type="button"
                       className={`agent-setup-card ${presetSelection === "gitlab_remote" ? "selected" : ""}`}
                       onClick={() => applyPreset("gitlab_remote")}
+                      aria-pressed={presetSelection === "gitlab_remote"}
                     >
                       <span className="agent-card-title">Remote GitLab Clone</span>
                       <span className="agent-card-desc">
-                        Clones from GitLab and opens a merge request on completion.
+                        Clones from GitLab and pushes the issue branch after each run.
                       </span>
-                    </div>
-                    <div
+                    </button>
+                    <button
+                      type="button"
                       className={`agent-setup-card ${presetSelection === "local_copy" ? "selected" : ""}`}
                       onClick={() => applyPreset("local_copy")}
+                      aria-pressed={presetSelection === "local_copy"}
                     >
                       <span className="agent-card-title">Local Copy (No Git)</span>
                       <span className="agent-card-desc">
                         Direct rsync copy of a local directory. No branch tracking.
                       </span>
-                    </div>
+                    </button>
                   </div>
 
                   <div className="section-subtitle">2 · Directories</div>
@@ -3607,8 +2744,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                   <div className="advanced-settings-row">
                     {presetIsRemote ? (
                       <div className="setup-form-group">
-                        <label className="setup-label">Repository Slug</label>
+                        <label className="setup-label" htmlFor="workspace-repository-slug">
+                          Repository Slug
+                        </label>
                         <input
+                          id="workspace-repository-slug"
                           type="text"
                           className="setup-input"
                           value={trackerProjectSlug}
@@ -3621,8 +2761,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       </div>
                     ) : (
                       <div className="setup-form-group">
-                        <label className="setup-label">Project Directory</label>
+                        <label className="setup-label" htmlFor="project-directory">
+                          Project Directory
+                        </label>
                         <input
+                          id="project-directory"
                           type="text"
                           className="setup-input"
                           value={projectDir}
@@ -3635,8 +2778,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       </div>
                     )}
                     <div className="setup-form-group">
-                      <label className="setup-label">Sandbox Root Directory</label>
+                      <label className="setup-label" htmlFor="workspace-root">
+                        Sandbox Root Directory
+                      </label>
                       <input
+                        id="workspace-root"
                         type="text"
                         className="setup-input"
                         value={workspaceRoot}
@@ -3673,11 +2819,15 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                       <span className="setup-field-help">
                         Shell hooks run inside each workspace. Leave a hook empty to skip it. Use{" "}
                         {"{{ project_dir }}"}, {"{{ project_slug }}"} and{" "}
-                        {"{{ issue.branch_name }}"} as template variables.
+                        {"{{ issue.branch_name }}"} as template variables, with{" "}
+                        <code>| shell_quote</code> when inserting them into commands.
                       </span>
                       <div className="setup-form-group">
-                        <label className="setup-label">Post-Creation Hook (after_create)</label>
+                        <label className="setup-label" htmlFor="hook-after-create">
+                          Post-Creation Hook (after_create)
+                        </label>
                         <input
+                          id="hook-after-create"
                           type="text"
                           className="setup-input"
                           value={hooksAfterCreate}
@@ -3685,12 +2835,15 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                             setHooksAfterCreate(e.target.value);
                             setPresetSelection("custom");
                           }}
-                          placeholder="e.g. git clone {{ project_dir }} . && git checkout -b {{ issue.branch_name }}"
+                          placeholder="e.g. git clone {{ project_dir | shell_quote }} . && git checkout -b {{ issue.branch_name | shell_quote }}"
                         />
                       </div>
                       <div className="setup-form-group">
-                        <label className="setup-label">Pre-Execution Hook (before_run)</label>
+                        <label className="setup-label" htmlFor="hook-before-run">
+                          Pre-Execution Hook (before_run)
+                        </label>
                         <input
+                          id="hook-before-run"
                           type="text"
                           className="setup-input"
                           value={hooksBeforeRun}
@@ -3705,8 +2858,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                         </span>
                       </div>
                       <div className="setup-form-group">
-                        <label className="setup-label">Post-Execution Hook (after_run)</label>
+                        <label className="setup-label" htmlFor="hook-after-run">
+                          Post-Execution Hook (after_run)
+                        </label>
                         <input
+                          id="hook-after-run"
                           type="text"
                           className="setup-input"
                           value={hooksAfterRun}
@@ -3867,8 +3023,11 @@ orchestrator to resolve issue **{{ issue.identifier }}**.
                     className="setup-form-group"
                     style={{ display: "flex", flexDirection: "column", marginTop: "0.4rem" }}
                   >
-                    <label className="setup-label">WORKFLOW.md Prompt Template</label>
+                    <label className="setup-label" htmlFor="prompt-template">
+                      WORKFLOW.md Prompt Template
+                    </label>
                     <textarea
+                      id="prompt-template"
                       className="setup-textarea"
                       style={{ minHeight: "140px", fontFamily: "monospace", fontSize: "0.75rem" }}
                       value={promptTemplate}

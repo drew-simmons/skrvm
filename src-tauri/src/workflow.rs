@@ -133,7 +133,7 @@ impl WorkflowStore {
 
 /// Parses the contents of WORKFLOW.md into a Workflow struct
 pub fn parse_workflow(content: &str, file_path: &Path) -> Result<Workflow, String> {
-    let (front_matter_str, prompt_template) = split_front_matter(content);
+    let (front_matter_str, prompt_template) = split_front_matter(content)?;
 
     let mut settings = if front_matter_str.trim().is_empty() {
         Settings::default()
@@ -146,7 +146,7 @@ pub fn parse_workflow(content: &str, file_path: &Path) -> Result<Workflow, Strin
     settings.finalize(workflow_dir);
     settings.validate()?;
 
-    let default_prompt = "You are working on a Linear issue.\n\nIdentifier: {{ issue.identifier }}\nTitle: {{ issue.title }}\nBody:\n{{ issue.description }}";
+    let default_prompt = "You are a coding agent working on tracker issue {{ issue.identifier }}.\n\nTitle: {{ issue.title }}\nBody:\n{{ issue.description }}";
     let prompt_template = if prompt_template.trim().is_empty() {
         default_prompt.to_string()
     } else {
@@ -160,7 +160,7 @@ pub fn parse_workflow(content: &str, file_path: &Path) -> Result<Workflow, Strin
 }
 
 /// Splits the front matter (between --- blocks) and the prompt template
-fn split_front_matter(content: &str) -> (String, String) {
+fn split_front_matter(content: &str) -> Result<(String, String), String> {
     let lines: Vec<&str> = content.lines().collect();
 
     if lines.first().map(|l| l.trim()) == Some("---") {
@@ -180,9 +180,13 @@ fn split_front_matter(content: &str) -> (String, String) {
             }
         }
 
-        (front_matter_lines.join("\n"), prompt_lines.join("\n"))
+        if inside_front_matter {
+            return Err("YAML front matter is missing its closing '---' delimiter".to_string());
+        }
+
+        Ok((front_matter_lines.join("\n"), prompt_lines.join("\n")))
     } else {
-        (String::new(), content.to_string())
+        Ok((String::new(), content.to_string()))
     }
 }
 
@@ -198,7 +202,7 @@ tracker:
 ---
 This is the prompt template content
 Line 2"#;
-        let (front, prompt) = split_front_matter(content);
+        let (front, prompt) = split_front_matter(content).unwrap();
         assert_eq!(front.trim(), "tracker:\n  kind: \"memory\"");
         assert_eq!(prompt.trim(), "This is the prompt template content\nLine 2");
     }
@@ -206,9 +210,15 @@ Line 2"#;
     #[test]
     fn test_split_front_matter_none() {
         let content = "Only prompt template content";
-        let (front, prompt) = split_front_matter(content);
+        let (front, prompt) = split_front_matter(content).unwrap();
         assert!(front.is_empty());
         assert_eq!(prompt, content);
+    }
+
+    #[test]
+    fn test_split_front_matter_requires_closing_delimiter() {
+        let error = split_front_matter("---\ntracker:\n  kind: local\nPrompt").unwrap_err();
+        assert!(error.contains("closing '---'"));
     }
 
     #[test]

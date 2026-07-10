@@ -255,30 +255,26 @@ body {
 /* Custom Scrollbars */
 .kanban-column-body::-webkit-scrollbar,
 .drawer-body::-webkit-scrollbar,
-.console-body::-webkit-scrollbar,
-.mini-todo-list::-webkit-scrollbar {
+.console-body::-webkit-scrollbar {
   width: 4px;
 }
 
 .kanban-column-body::-webkit-scrollbar-track,
 .drawer-body::-webkit-scrollbar-track,
-.console-body::-webkit-scrollbar-track,
-.mini-todo-list::-webkit-scrollbar-track {
+.console-body::-webkit-scrollbar-track {
   background: transparent;
 }
 
 .kanban-column-body::-webkit-scrollbar-thumb,
 .drawer-body::-webkit-scrollbar-thumb,
-.console-body::-webkit-scrollbar-thumb,
-.mini-todo-list::-webkit-scrollbar-thumb {
+.console-body::-webkit-scrollbar-thumb {
   background: var(--border-color);
   border-radius: 2px;
 }
 
 .kanban-column-body::-webkit-scrollbar-thumb:hover,
 .drawer-body::-webkit-scrollbar-thumb:hover,
-.console-body::-webkit-scrollbar-thumb:hover,
-.mini-todo-list::-webkit-scrollbar-thumb:hover {
+.console-body::-webkit-scrollbar-thumb:hover {
   background: var(--border-color-hover);
 }
 
@@ -295,6 +291,10 @@ body {
   transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   position: relative;
   user-select: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  width: 100%;
 }
 
 .kanban-card:hover {
@@ -432,9 +432,9 @@ body {
   transition: width 0.3s ease;
 }
 
-/* Vintage macOS Badges */
+/* Compact status badges */
 .macos-badge {
-  background-color: #71717a; /* Sleek vintage gray */
+  background-color: #71717a;
   background-image: linear-gradient(180deg, #8e8e93 0%, #636366 100%);
   border: 1px solid #555558;
   color: #ffffff;
@@ -753,172 +753,6 @@ body {
   user-select: none;
 }
 
-/* Interactive Mini-TodoMVC Badge Demonstration Widget */
-.mini-todomvc {
-  background: #ffffff;
-  border-radius: 8px;
-  border: 1px solid #dcdcdc;
-  box-shadow: 0 4px 15px rgba(0, 0, 0, 0.1);
-  color: #2f2f2f;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  max-height: 220px;
-}
-
-.mini-todo-header {
-  background: #f3f3f3;
-  border-bottom: 1px solid #e2e2e2;
-  padding: 0.4rem 0.6rem;
-  font-size: 0.72rem;
-  font-weight: 600;
-  text-align: center;
-  color: #7d7d7d;
-  letter-spacing: 0.5px;
-}
-
-.mini-todo-input-form {
-  padding: 0.4rem;
-  border-bottom: 1px solid #eeeeee;
-  display: flex;
-  background: #ffffff;
-}
-
-.mini-todo-input {
-  flex: 1;
-  padding: 0.3rem 0.5rem;
-  border: 1px solid #d3d3d3;
-  border-radius: 4px;
-  font-size: 0.75rem;
-  font-family: inherit;
-  outline: none;
-  background: #fdfdfd;
-}
-
-.mini-todo-input:focus {
-  border-color: #a0a0a0;
-}
-
-.mini-todo-list {
-  flex: 1;
-  overflow-y: auto;
-  background: #ffffff;
-  padding: 0.2rem 0.4rem;
-  display: flex;
-  flex-direction: column;
-  max-height: 95px;
-}
-
-.mini-todo-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0.25rem 0.3rem;
-  border-bottom: 1px solid #f9f9f9;
-  font-size: 0.75rem;
-}
-
-.mini-todo-item-left {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-}
-
-.mini-todo-toggle {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 1px solid #ccc;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.mini-todo-toggle.completed {
-  border-color: #5dc2af;
-  background: #f4fbf9;
-}
-
-.mini-todo-toggle.completed::after {
-  content: "✓";
-  color: #5dc2af;
-  font-size: 0.6rem;
-  font-weight: bold;
-}
-
-.mini-todo-text {
-  color: #4d4d4d;
-}
-
-.mini-todo-text.completed {
-  color: #d9d9d9;
-  text-decoration: line-through;
-}
-
-.mini-todo-delete {
-  background: transparent;
-  border: none;
-  color: #cc9a9a;
-  cursor: pointer;
-  font-size: 0.75rem;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.mini-todo-item:hover .mini-todo-delete {
-  opacity: 1;
-}
-
-.mini-todo-delete:hover {
-  color: #af5b5b;
-}
-
-.mini-todo-footer {
-  background: #fafafa;
-  border-top: 1px solid #e6e6e6;
-  padding: 0.4rem 0.6rem;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 0.7rem;
-  color: #777777;
-}
-
-.mini-todo-tabs {
-  display: flex;
-  gap: 0.3rem;
-}
-
-.mini-todo-tab {
-  padding: 0.1rem 0.4rem;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 0.2rem;
-  transition: all 0.15s ease;
-  font-weight: 500;
-}
-
-.mini-todo-tab:hover {
-  border-color: rgba(0, 0, 0, 0.05);
-}
-
-.mini-todo-tab.selected {
-  border-color: rgba(175, 47, 47, 0.2);
-  background: rgba(175, 47, 47, 0.03);
-}
-
-.mini-todo-tab .macos-badge {
-  font-size: 0.58rem;
-  padding: 0.02rem 0.3rem;
-  box-shadow:
-    inset 0 1px 0px rgba(255, 255, 255, 0.2),
-    0 1px 1px rgba(0, 0, 0, 0.2);
-}
-
 /* Operator handoff block details inputs */
 .handoff-panel {
   background: rgba(245, 158, 11, 0.03);
@@ -1024,6 +858,7 @@ body {
   font-weight: 600;
   color: var(--color-text-main);
   text-shadow: 0 0 10px rgba(255, 255, 255, 0.1);
+  margin: 0;
 }
 
 .setup-modal-close {
@@ -1053,8 +888,11 @@ body {
 
 .setup-step-indicator {
   padding: 0.65rem 0.4rem;
+  background: transparent;
+  border: 0;
   text-align: center;
   font-size: 0.72rem;
+  font-family: inherit;
   font-weight: 500;
   color: var(--color-text-muted);
   cursor: pointer;
@@ -1210,6 +1048,8 @@ body {
   flex-direction: column;
   gap: 0.4rem;
   position: relative;
+  color: inherit;
+  font: inherit;
   box-shadow:
     0 4px 6px -1px rgba(0, 0, 0, 0.1),
     0 2px 4px -1px rgba(0, 0, 0, 0.06);
@@ -1598,6 +1438,18 @@ body {
   align-items: center;
   cursor: pointer;
   transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  width: 100%;
+}
+
+.kanban-card:focus-visible,
+.history-card:focus-visible,
+.agent-setup-card:focus-visible,
+.setup-step-indicator:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
 }
 
 .history-card:hover {
@@ -1714,71 +1566,6 @@ body {
 
 .transcript-message {
   color: var(--color-text-main);
-}
-
-/* Spec-Driven Development (SDD) Styling */
-.sdd-wizard {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  margin-top: 0.5rem;
-}
-
-.sdd-wizard-tabs {
-  scrollbar-width: none;
-}
-
-.sdd-wizard-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.scorecard-box {
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-  transition: all 0.2s ease;
-}
-
-.scorecard-box:hover {
-  background: rgba(255, 255, 255, 0.05) !important;
-}
-
-.task-dag-container {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
-
-.task-node {
-  transition:
-    border-color 0.25s ease,
-    background-color 0.25s ease;
-}
-
-.task-node:hover {
-  background-color: rgba(255, 255, 255, 0.02) !important;
-  border-color: rgba(255, 255, 255, 0.1) !important;
-}
-
-/* Task status pulse animations */
-.status-dot.in_progress {
-  animation: pulse-glow-small 1.2s infinite ease-in-out;
-}
-
-@keyframes pulse-glow-small {
-  0% {
-    opacity: 0.6;
-    transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgba(6, 182, 212, 0.4);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.05);
-    box-shadow: 0 0 6px 2px rgba(6, 182, 212, 0.2);
-  }
-  100% {
-    opacity: 0.6;
-    transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgba(6, 182, 212, 0.4);
-  }
 }
 
 /* ─────────────────────────────────────────────

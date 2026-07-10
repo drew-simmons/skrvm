@@ -16,14 +16,13 @@ pub fn sanitize_workspace_key(identifier: &str) -> String {
         .collect()
 }
 
-/// Formats and sanitizes a workspace directory name using the issue identifier and title.
-/// Creates a lowercase, alphanumeric-and-hyphen-only slug (e.g., "11-fix-local-directory-names").
-pub fn get_workspace_dir_name(identifier: &str, title: &str) -> String {
-    let combined = format!("{}-{}", identifier, title);
+/// Formats a stable workspace directory name from the issue identifier.
+/// Titles are deliberately ignored because they can change while a run is active.
+pub fn get_workspace_dir_name(identifier: &str, _title: &str) -> String {
     let mut slug = String::new();
     let mut last_char_was_separator = false;
 
-    for c in combined.chars() {
+    for c in identifier.chars() {
         if c.is_ascii_alphanumeric() {
             slug.push(c.to_ascii_lowercase());
             last_char_was_separator = false;
@@ -55,8 +54,19 @@ pub fn validate_workspace_cwd(workspace: &Path, workspace_root: &Path) -> Result
         .canonicalize()
         .map_err(|e| format!("Failed to canonicalize workspace root: {}", e))?;
 
-    // Create directory if it does not exist to allow canonicalization
     if !workspace.exists() {
+        let parent = workspace
+            .parent()
+            .ok_or_else(|| "Workspace path has no parent directory".to_string())?;
+        let canonical_parent = parent
+            .canonicalize()
+            .map_err(|e| format!("Failed to canonicalize workspace parent: {}", e))?;
+        if !canonical_parent.starts_with(&canonical_root) {
+            return Err(format!(
+                "Workspace parent {:?} is outside the workspace root {:?}",
+                canonical_parent, canonical_root
+            ));
+        }
         std::fs::create_dir_all(workspace)
             .map_err(|e| format!("Failed to create workspace directory: {}", e))?;
     }
@@ -98,17 +108,14 @@ mod tests {
 
     #[test]
     fn test_get_workspace_dir_name() {
-        assert_eq!(
-            get_workspace_dir_name("11", "Test Ticket"),
-            "11-test-ticket"
-        );
+        assert_eq!(get_workspace_dir_name("11", "Test Ticket"), "11");
         assert_eq!(
             get_workspace_dir_name("PROJ-12", "Fix local directory names!"),
-            "proj-12-fix-local-directory-names"
+            "proj-12"
         );
         assert_eq!(
             get_workspace_dir_name("13", "Bug (fix) #123: emoji 🚀 !!"),
-            "13-bug-fix-123-emoji"
+            "13"
         );
         assert_eq!(get_workspace_dir_name("14", "..."), "14");
     }
@@ -140,10 +147,14 @@ mod tests {
         std::fs::create_dir_all(&temp_root).unwrap();
 
         // Create an outside path
-        let outside_workspace = temp_root.parent().unwrap().join("malicious_escape");
+        let outside_workspace = temp_root.parent().unwrap().join(format!(
+            "malicious_escape_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
         let res = validate_workspace_cwd(&outside_workspace, &temp_root);
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("outside the workspace root"));
+        assert!(!outside_workspace.exists());
 
         std::fs::remove_dir_all(&temp_root).ok();
     }

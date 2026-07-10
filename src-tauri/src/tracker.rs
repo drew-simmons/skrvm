@@ -18,6 +18,10 @@ fn get_memory_tracker() -> &'static Mutex<MemoryTrackerState> {
     })
 }
 
+fn is_local_tracker(kind: &str) -> bool {
+    kind == "local" || kind == "memory"
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockerRef {
     pub id: String,
@@ -41,6 +45,98 @@ pub struct Issue {
     pub assigned_to_worker: bool,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LocalIssue {
+    id: String,
+    identifier: Option<String>,
+    title: String,
+    description: Option<String>,
+    priority: Option<i64>,
+    #[serde(default = "default_local_state")]
+    state: String,
+    branch_name: Option<String>,
+    url: Option<String>,
+    assignee: Option<String>,
+    #[serde(default)]
+    blocked_by: Vec<BlockerRef>,
+    #[serde(default)]
+    labels: Vec<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+}
+
+fn default_local_state() -> String {
+    "Todo".to_string()
+}
+
+fn normalize_local_issue(node: LocalIssue, config: &Settings) -> Issue {
+    let identifier = node.identifier.unwrap_or_else(|| node.id.clone());
+    let assigned_to_worker = match (config.tracker.assignee.as_deref(), node.assignee.as_deref()) {
+        (Some(filter), Some(assignee)) => filter.eq_ignore_ascii_case(assignee),
+        (Some(_), None) => false,
+        _ => true,
+    };
+    let branch_name = node.branch_name.or_else(|| {
+        let title = slugify(&node.title);
+        Some(if title.is_empty() {
+            format!("feature/issue-{}", identifier.to_lowercase())
+        } else {
+            format!("feature/issue-{}-{}", identifier.to_lowercase(), title)
+        })
+    });
+
+    Issue {
+        id: node.id,
+        identifier,
+        title: node.title,
+        description: node.description,
+        priority: node.priority,
+        state: node.state,
+        branch_name,
+        url: node.url,
+        assignee_id: node.assignee,
+        blocked_by: node.blocked_by,
+        labels: node.labels,
+        assigned_to_worker,
+        created_at: node.created_at,
+        updated_at: node.updated_at,
+    }
+}
+
+fn read_local_issues(config: &Settings) -> Result<Vec<Issue>, String> {
+    let path = &config.tracker.endpoint;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read local issue file '{}': {}", path, e))?;
+    let issues: Vec<LocalIssue> = serde_json::from_str(&content)
+        .map_err(|e| format!("Failed to parse local issue file '{}': {}", path, e))?;
+    Ok(issues
+        .into_iter()
+        .map(|issue| normalize_local_issue(issue, config))
+        .collect())
+}
+
+fn demo_issue(state: &str) -> Issue {
+    Issue {
+        id: "demo-issue-1".to_string(),
+        identifier: "DEMO-101".to_string(),
+        title: "Review the zero-config Skrvm demo workspace".to_string(),
+        description: Some(
+            "This local demo verifies workspace creation, agent launch, live logs, and completion without external credentials."
+                .to_string(),
+        ),
+        priority: Some(2),
+        state: state.to_string(),
+        branch_name: Some("feature/demo-workspace".to_string()),
+        url: None,
+        assignee_id: Some("local".to_string()),
+        blocked_by: vec![],
+        labels: vec!["demo".to_string()],
+        assigned_to_worker: true,
+        created_at: None,
+        updated_at: None,
+    }
 }
 
 // GraphQL Response structures
@@ -142,7 +238,20 @@ struct PageInfo {
 
 /// Polls Linear for candidate work based on active states and project filters
 pub async fn fetch_candidate_issues(config: &Settings) -> Result<Vec<Issue>, String> {
-    if config.tracker.kind == "memory" {
+    if is_local_tracker(&config.tracker.kind) {
+        if !config.tracker.endpoint.is_empty() {
+            let active_states: Vec<String> = config
+                .tracker
+                .active_states
+                .iter()
+                .map(|state| state.to_lowercase())
+                .collect();
+            return Ok(read_local_issues(config)?
+                .into_iter()
+                .filter(|issue| active_states.contains(&issue.state.to_lowercase()))
+                .collect());
+        }
+
         let tracker = get_memory_tracker();
         let mut guard = tracker.lock().unwrap();
 
@@ -155,22 +264,7 @@ pub async fn fetch_candidate_issues(config: &Settings) -> Result<Vec<Issue>, Str
 
         if guard.dispatched_at.is_none() {
             guard.dispatched_at = Some(now);
-            return Ok(vec![Issue {
-                id: "demo-issue-1".to_string(),
-                identifier: "DEMO-101".to_string(),
-                title: "Implement vintage macOS-style badges in TodoMVC footer".to_string(),
-                description: Some("We need to add vintage macOS-styled badges to the Active and Completed filter tabs in the TodoMVC footer to display their respective item counts dynamically. Do not change the behavior of the filters themselves.".to_string()),
-                priority: Some(2),
-                state: "Todo".to_string(),
-                branch_name: Some("feature/demo-badges".to_string()),
-                url: Some("https://github.com/drew-simmons/skrvm/issues/101".to_string()),
-                assignee_id: Some("me".to_string()),
-                blocked_by: vec![],
-                labels: vec!["enhancement".to_string()],
-                assigned_to_worker: true,
-                created_at: Some("2026-05-30T09:00:00Z".to_string()),
-                updated_at: Some("2026-05-30T09:00:00Z".to_string()),
-            }]);
+            return Ok(vec![demo_issue("Todo")]);
         } else {
             return Ok(Vec::new());
         }
@@ -317,7 +411,15 @@ pub async fn fetch_issue_states_by_ids(
         return Ok(Vec::new());
     }
 
-    if config.tracker.kind == "memory" {
+    if is_local_tracker(&config.tracker.kind) {
+        if !config.tracker.endpoint.is_empty() {
+            let issues = read_local_issues(config)?;
+            return Ok(ids
+                .iter()
+                .filter_map(|id| issues.iter().find(|issue| &issue.id == id).cloned())
+                .collect());
+        }
+
         let tracker = get_memory_tracker();
         let guard = tracker.lock().unwrap();
 
@@ -335,22 +437,7 @@ pub async fn fetch_issue_states_by_ids(
                     "Todo".to_string()
                 };
 
-                result.push(Issue {
-                    id: "demo-issue-1".to_string(),
-                    identifier: "DEMO-101".to_string(),
-                    title: "Implement vintage macOS-style badges in TodoMVC footer".to_string(),
-                    description: Some("We need to add vintage macOS-styled badges to the Active and Completed filter tabs in the TodoMVC footer to display their respective item counts dynamically. Do not change the behavior of the filters themselves.".to_string()),
-                    priority: Some(2),
-                    state,
-                    branch_name: Some("feature/demo-badges".to_string()),
-                    url: Some("https://github.com/drew-simmons/skrvm/issues/101".to_string()),
-                    assignee_id: Some("me".to_string()),
-                    blocked_by: vec![],
-                    labels: vec!["enhancement".to_string()],
-                    assigned_to_worker: true,
-                    created_at: Some("2026-05-30T09:00:00Z".to_string()),
-                    updated_at: Some("2026-05-30T09:00:00Z".to_string()),
-                });
+                result.push(demo_issue(&state));
             }
         }
         return Ok(result);
@@ -483,8 +570,18 @@ pub async fn fetch_issues_by_states(
         return Ok(Vec::new());
     }
 
-    if config.tracker.kind == "memory" {
-        return Ok(Vec::new());
+    if is_local_tracker(&config.tracker.kind) {
+        if config.tracker.endpoint.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(read_local_issues(config)?
+            .into_iter()
+            .filter(|issue| {
+                state_names
+                    .iter()
+                    .any(|state| state.eq_ignore_ascii_case(&issue.state))
+            })
+            .collect());
     }
 
     if config.tracker.kind == "jira" {
@@ -834,7 +931,11 @@ struct JiraSubIssueFields {
     status: JiraStatus,
 }
 
-fn normalize_jira_issue(node: JiraIssueNode, assignee_filter: Option<&str>) -> Issue {
+fn normalize_jira_issue(
+    node: JiraIssueNode,
+    assignee_filter: Option<&str>,
+    endpoint: &str,
+) -> Issue {
     let state_name = node.fields.status.name.clone();
     let assignee_id = node.fields.assignee.as_ref().map(|a| a.id.clone());
 
@@ -876,7 +977,11 @@ fn normalize_jira_issue(node: JiraIssueNode, assignee_filter: Option<&str>) -> I
     };
 
     // construct raw link URL best effort
-    let jira_url = Some(format!("{}/browse/{}", node.key, node.key));
+    let jira_url = Some(format!(
+        "{}/browse/{}",
+        endpoint.trim_end_matches('/'),
+        node.key
+    ));
 
     Issue {
         id: node.id,
@@ -982,7 +1087,11 @@ async fn fetch_candidate_issues_jira(config: &Settings) -> Result<Vec<Issue>, St
 
         let count = resp.issues.len();
         for node in resp.issues {
-            let normalized = normalize_jira_issue(node, config.tracker.assignee.as_deref());
+            let normalized = normalize_jira_issue(
+                node,
+                config.tracker.assignee.as_deref(),
+                &config.tracker.endpoint,
+            );
             all_issues.push(normalized);
         }
 
@@ -1061,7 +1170,11 @@ async fn fetch_issue_states_by_ids_jira(
 
     let mut result = Vec::new();
     for node in resp.issues {
-        let normalized = normalize_jira_issue(node, config.tracker.assignee.as_deref());
+        let normalized = normalize_jira_issue(
+            node,
+            config.tracker.assignee.as_deref(),
+            &config.tracker.endpoint,
+        );
         result.push(normalized);
     }
 
@@ -1150,7 +1263,11 @@ async fn fetch_issues_by_states_jira(
 
         let count = resp.issues.len();
         for node in resp.issues {
-            let normalized = normalize_jira_issue(node, config.tracker.assignee.as_deref());
+            let normalized = normalize_jira_issue(
+                node,
+                config.tracker.assignee.as_deref(),
+                &config.tracker.endpoint,
+            );
             all_issues.push(normalized);
         }
 
@@ -1295,6 +1412,20 @@ fn normalize_github_issue(node: GitHubIssue, config: &Settings) -> Issue {
 }
 
 async fn fetch_candidate_issues_github(config: &Settings) -> Result<Vec<Issue>, String> {
+    let issues = fetch_github_issues(config, "open").await?;
+    Ok(issues
+        .into_iter()
+        .filter(|issue| {
+            config
+                .tracker
+                .active_states
+                .iter()
+                .any(|state| state.eq_ignore_ascii_case(&issue.state))
+        })
+        .collect())
+}
+
+async fn fetch_github_issues(config: &Settings, native_state: &str) -> Result<Vec<Issue>, String> {
     let client = reqwest::Client::new();
     let api_key = config
         .tracker
@@ -1307,8 +1438,11 @@ async fn fetch_candidate_issues_github(config: &Settings) -> Result<Vec<Issue>, 
 
     loop {
         let url = format!(
-            "{}/repos/{}/issues?state=all&per_page=50&page={}",
-            config.tracker.endpoint, config.tracker.project_slug, page
+            "{}/repos/{}/issues?state={}&per_page=50&page={}",
+            config.tracker.endpoint.trim_end_matches('/'),
+            config.tracker.project_slug,
+            native_state,
+            page
         );
 
         let res = client
@@ -1341,17 +1475,12 @@ async fn fetch_candidate_issues_github(config: &Settings) -> Result<Vec<Issue>, 
             if node.pull_request.is_some() {
                 continue; // Ignore pull requests
             }
-            let normalized = normalize_github_issue(node, config);
-            if config
-                .tracker
-                .active_states
-                .iter()
-                .any(|s| s.to_lowercase() == normalized.state.to_lowercase())
-            {
-                all_issues.push(normalized);
-            }
+            all_issues.push(normalize_github_issue(node, config));
         }
 
+        if count < 50 {
+            break;
+        }
         page += 1;
     }
 
@@ -1389,14 +1518,22 @@ async fn fetch_issue_states_by_ids_github(
             .await
             .map_err(|e| format!("GitHub request failed for issue {}: {}", id, e))?;
 
-        if res.status().is_success() {
-            let node: GitHubIssue = res
-                .json()
-                .await
-                .map_err(|e| format!("Failed to parse GitHub response: {}", e))?;
-            if node.pull_request.is_none() {
-                result.push(normalize_github_issue(node, config));
-            }
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        if !res.status().is_success() {
+            return Err(format!(
+                "GitHub issue {} refresh failed with status: {}",
+                id,
+                res.status()
+            ));
+        }
+        let node: GitHubIssue = res
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse GitHub response: {}", e))?;
+        if node.pull_request.is_none() {
+            result.push(normalize_github_issue(node, config));
         }
     }
 
@@ -1418,7 +1555,7 @@ async fn fetch_issues_by_states_github(
         return Ok(Vec::new());
     }
 
-    let all = fetch_candidate_issues_github(config).await?;
+    let all = fetch_github_issues(config, "all").await?;
     let filtered: Vec<Issue> = all
         .into_iter()
         .filter(|issue| {
@@ -1571,6 +1708,20 @@ fn normalize_gitlab_issue(node: GitLabIssue, config: &Settings) -> Issue {
 }
 
 async fn fetch_candidate_issues_gitlab(config: &Settings) -> Result<Vec<Issue>, String> {
+    let issues = fetch_gitlab_issues(config, "opened").await?;
+    Ok(issues
+        .into_iter()
+        .filter(|issue| {
+            config
+                .tracker
+                .active_states
+                .iter()
+                .any(|state| state.eq_ignore_ascii_case(&issue.state))
+        })
+        .collect())
+}
+
+async fn fetch_gitlab_issues(config: &Settings, native_state: &str) -> Result<Vec<Issue>, String> {
     let client = reqwest::Client::new();
     let api_key = config
         .tracker
@@ -1585,9 +1736,10 @@ async fn fetch_candidate_issues_gitlab(config: &Settings) -> Result<Vec<Issue>, 
 
     loop {
         let url = format!(
-            "{}/api/v4/projects/{}/issues?per_page=50&page={}",
+            "{}/api/v4/projects/{}/issues?state={}&per_page=50&page={}",
             config.tracker.endpoint.trim_end_matches('/'),
             project_slug_encoded,
+            native_state,
             page
         );
 
@@ -1622,17 +1774,12 @@ async fn fetch_candidate_issues_gitlab(config: &Settings) -> Result<Vec<Issue>, 
         }
 
         for node in nodes {
-            let normalized = normalize_gitlab_issue(node, config);
-            if config
-                .tracker
-                .active_states
-                .iter()
-                .any(|s| s.to_lowercase() == normalized.state.to_lowercase())
-            {
-                all_issues.push(normalized);
-            }
+            all_issues.push(normalize_gitlab_issue(node, config));
         }
 
+        if count < 50 {
+            break;
+        }
         page += 1;
     }
 
@@ -1678,13 +1825,21 @@ async fn fetch_issue_states_by_ids_gitlab(
             .await
             .map_err(|e| format!("GitLab request failed for issue {}: {}", id, e))?;
 
-        if res.status().is_success() {
-            let node: GitLabIssue = res
-                .json()
-                .await
-                .map_err(|e| format!("Failed to parse GitLab response: {}", e))?;
-            result.push(normalize_gitlab_issue(node, config));
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
         }
+        if !res.status().is_success() {
+            return Err(format!(
+                "GitLab issue {} refresh failed with status: {}",
+                id,
+                res.status()
+            ));
+        }
+        let node: GitLabIssue = res
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse GitLab response: {}", e))?;
+        result.push(normalize_gitlab_issue(node, config));
     }
 
     // Sort to match order of input ids best-effort
@@ -1705,7 +1860,7 @@ async fn fetch_issues_by_states_gitlab(
         return Ok(Vec::new());
     }
 
-    let all = fetch_candidate_issues_gitlab(config).await?;
+    let all = fetch_gitlab_issues(config, "all").await?;
     let filtered: Vec<Issue> = all
         .into_iter()
         .filter(|issue| {
@@ -1762,7 +1917,7 @@ mod tests {
         }"#;
 
         let node: JiraIssueNode = serde_json::from_str(raw_json).unwrap();
-        let issue = normalize_jira_issue(node, Some("user-456"));
+        let issue = normalize_jira_issue(node, Some("user-456"), "https://acme.atlassian.net");
 
         assert_eq!(issue.id, "10001");
         assert_eq!(issue.identifier, "PROJ-123");
@@ -1773,6 +1928,10 @@ mod tests {
         );
         assert_eq!(issue.priority, Some(2)); // High maps to 2
         assert_eq!(issue.state, "Todo");
+        assert_eq!(
+            issue.url,
+            Some("https://acme.atlassian.net/browse/PROJ-123".to_string())
+        );
         assert_eq!(
             issue.branch_name,
             Some("feature/issue-proj-123-fix-some-bugs".to_string())
@@ -1978,7 +2137,7 @@ mod tests {
                     || req_str.contains("PRIVATE-TOKEN: mock-test-token")
             );
             assert!(req_str.contains(
-                "GET /api/v4/projects/drew-simmons%2Fskrvm/issues?per_page=50&page=1 HTTP/1.1"
+                "GET /api/v4/projects/drew-simmons%2Fskrvm/issues?state=opened&per_page=50&page=1 HTTP/1.1"
             ));
 
             // Respond with HTTP 200 containing issues
@@ -1989,20 +2148,6 @@ mod tests {
                 body
             );
             socket.write_all(response.as_bytes()).await.unwrap();
-
-            // Next page request will be empty array to stop loop
-            let (mut socket2, _) = listener.accept().await.unwrap();
-            let mut buf2 = [0; 1024];
-            let n2 = socket2.read(&mut buf2).await.unwrap();
-            let req_str2 = String::from_utf8_lossy(&buf2[..n2]);
-            assert!(req_str2.contains("page=2"));
-            let body2 = "[]";
-            let response2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-                body2.len(),
-                body2
-            );
-            socket2.write_all(response2.as_bytes()).await.unwrap();
         });
 
         let config = Settings {
@@ -2022,5 +2167,88 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].id, "42");
         assert_eq!(issues[0].title, "Fix alignment");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_terminal_issues_gitlab_mock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.contains("state=all"));
+
+            let body = r#"[{"id":12345,"iid":42,"title":"Done","description":null,"state":"closed","web_url":"https://gitlab.test/issues/42","assignee":null,"labels":[],"created_at":"2026-05-30T12:00:00Z","updated_at":"2026-05-30T12:30:00Z"}]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let config = Settings {
+            tracker: crate::config::TrackerConfig {
+                kind: "gitlab".to_string(),
+                endpoint: format!("http://127.0.0.1:{}", port),
+                api_key: Some("token".to_string()),
+                project_slug: "acme/repo".to_string(),
+                active_states: vec!["Todo".to_string()],
+                terminal_states: vec!["Done".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let issues = fetch_issues_by_states_gitlab(&config, &["Done".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].state, "Done");
+    }
+
+    #[test]
+    fn test_read_local_issues() {
+        let path = std::env::temp_dir().join(format!(
+            "skrvm_local_issues_{}.json",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::write(
+            &path,
+            r#"[
+                {
+                    "id": "LOCAL-1",
+                    "title": "Fix local flow",
+                    "description": "Use the file-backed tracker",
+                    "labels": ["skrvm"]
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let config = Settings {
+            tracker: crate::config::TrackerConfig {
+                kind: "local".to_string(),
+                endpoint: path.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let issues = read_local_issues(&config).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].identifier, "LOCAL-1");
+        assert_eq!(issues[0].state, "Todo");
+        assert_eq!(
+            issues[0].branch_name,
+            Some("feature/issue-local-1-fix-local-flow".to_string())
+        );
+
+        std::fs::remove_file(path).ok();
     }
 }

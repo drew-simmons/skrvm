@@ -1,138 +1,40 @@
 ---
 title: Getting Started
-description: Walkthrough guide for setting up and running Skrvm Orchestrator locally.
+description: Install Skrvm, run the offline demo, and connect a real project.
 ---
 
-Welcome to Skrvm! This guide will help you set up the desktop coding agent
-orchestrator locally on your machine and run an offline demonstration in under
-five minutes.
+## Prerequisites
 
----
+Install Node.js 20 or newer, pnpm 9, Rust stable, and the
+[Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your
+platform.
 
-## 📋 Prerequisites
-
-Before setting up Skrvm, ensure you have the following toolchains installed:
-
-- **Rust & Cargo** (v1.75+ or newer) for building the backend core.
-- **Node.js** (v18+ or newer) for the React web interface.
-- **pnpm** (Package manager, `npm i -g pnpm`) for managing dependencies.
-
----
-
-## 🚀 Step-by-Step Setup
-
-Follow these steps to initialize the codebase and run your first sandbox:
-
-### 1. Clone the Codebase
-
-Clone the repository and move into the project root:
+## Run the app
 
 ```bash
 git clone https://github.com/drew-simmons/skrvm.git
 cd skrvm
-```
-
-### 2. Install Project Dependencies
-
-Install standard npm dependencies for the frontend React application and verify
-the build setup:
-
-```bash
 pnpm install
-```
-
-### 3. Setup Your Local `WORKFLOW.md`
-
-Skrvm relies on a central configuration file called `WORKFLOW.md` in the root of
-the project. For this quick setup, we will configure a local, credentials-free
-**Memory Tracker** workflow.
-
-Create a `WORKFLOW.md` file in your project root with the following YAML
-frontmatter and template:
-
-```yaml
----
-tracker:
-  kind: "memory"
-  endpoint: ""
-  api_key: ""
-  project_slug: "DEMO"
-  active_states:
-    - "Todo"
-  terminal_states:
-    - "Done"
-
-polling:
-  interval_ms: 10000
-
-workspace:
-  root: "~/dev/scratch/skrvm/workspaces"
-
-agent:
-  max_concurrent_agents: 2
-  max_turns: 5
-
-codex:
-  command: "./scratch/mock_agent.sh"
-  thread_sandbox: "workspace-write"
----
-You are a helpful coding agent. Solve this issue:
-Issue: { { issue.title } }
-```
-
-### 4. Create a Mock Agent Script
-
-To run the offline setup without requiring real OpenAI/Anthropic keys, let's
-create a small script that mimics the JSON-RPC agent handshake.
-
-Create a folder called `scratch/` in the project root:
-
-```bash
-mkdir -p scratch
-```
-
-Now create a script at `scratch/mock_agent.sh` and populate it:
-
-```bash
-#!/bin/bash
-# Mock Agent Stdio Handshake Script
-read -r line # Read initialize
-echo '{"id":1,"result":{"capabilities":{}}}'
-read -r line # Read initialized
-read -r line # Read thread/start
-echo '{"id":2,"result":{"thread":{"id":"mock-thread-id"}}}'
-read -r line # Read turn/start
-echo '{"id":3,"result":{"turn":{"id":"mock-turn-id"}}}'
-sleep 3
-echo '{"method":"turn/completed","params":{"usage":{"input_tokens":120,"output_tokens":80}}}'
-```
-
-Make the script executable:
-
-```bash
-chmod +x scratch/mock_agent.sh
-```
-
-### 5. Run the Desktop App in Dev Mode
-
-Start the Vite frontend development server and the Tauri wrapper:
-
-```bash
 pnpm tauri dev
 ```
 
-The desktop dashboard window will open, showing a live Kanban board populated
-with mock issues from your Memory tracker. The orchestrator loop will
-automatically boot the mock agent script inside
-`~/dev/scratch/skrvm/workspaces`!
+When `WORKFLOW.md` is missing, Skrvm creates a local offline demo with a
+bundled mock agent. This verifies scheduling, workspace creation, logs, and
+completion without credentials.
 
----
+## Connect a project
 
-## 🔍 Next Steps
+Open **Setup Wizard** and choose:
 
-Now that you have your first offline run working:
+1. A team profile. This sets concurrency and recommends a label gate for shared
+   trackers.
+2. GitHub, GitLab, Linear, Jira, or a local JSON issue file.
+3. Codex, Claude Code, Kiro, Pi, Antigravity, or a custom command.
+4. A workspace source and lifecycle hooks.
+5. Review, verify, and save.
 
-- Learn how to configure Jira or Linear trackers in the
-  [Configuration Guide](/skrvm/guides/configuration/).
-- Understand the orchestrator architecture in
-  [System Architecture](/skrvm/guides/architecture/).
+Skrvm writes the result to `WORKFLOW.md`. Credentials should be environment
+references such as `$GITHUB_TOKEN`, not literal tokens.
+
+Continue with the [Configuration Guide](/skrvm/guides/configuration/) or
+[Integrations Guide](/skrvm/guides/integrations/).
