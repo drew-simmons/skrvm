@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.0](https://github.com/drew-simmons/skrvm/compare/v0.7.0...v0.8.0) (2026-07-10)
+
+
+### Features
+
+* refactor tracker and wizard ([a6404dd](https://github.com/drew-simmons/skrvm/commit/a6404dd70f910cd94d6ad4ec1f4d42c59b178de6))
+* track changes ([5c787a1](https://github.com/drew-simmons/skrvm/commit/5c787a116a713c7c8aaa7eb6744c1ffca7e7597c))
+
 ## [0.7.0](https://github.com/drew-simmons/skrvm/compare/v0.6.1...v0.7.0) (2026-06-03)
 
 

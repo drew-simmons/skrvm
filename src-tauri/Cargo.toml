@@ -1,6 +1,6 @@
 [package]
 name = "skrvm"
-version = "0.7.0"
+version = "0.8.0"
 description = "Desktop coding-agent orchestrator"
 authors = ["Drew Simmons"]
 edition = "2021"
